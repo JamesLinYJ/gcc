@@ -1594,8 +1594,10 @@
   /* split_double produces integer words for a floating constant.  Keep
      those words in SImode: CONST_INT is not a valid SFmode move source.
      DFmode values already occupy address-register pairs on Xtensa.  */
-  xtensa_split_operand_pair (operands,
-                            CONST_DOUBLE_P (operands[1]) ? SImode : SFmode);
+  machine_mode split_mode = SFmode;
+  if (CONST_DOUBLE_P (operands[1]))
+    split_mode = SImode;
+  xtensa_split_operand_pair (operands, split_mode);
 }
   [(set_attr "mode" "DF")])
 
