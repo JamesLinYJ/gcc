@@ -1591,7 +1591,11 @@
   [(set (match_dup 0) (match_dup 2))
    (set (match_dup 1) (match_dup 3))]
 {
-  xtensa_split_operand_pair (operands, SFmode);
+  /* split_double produces integer words for a floating constant.  Keep
+     those words in SImode: CONST_INT is not a valid SFmode move source.
+     DFmode values already occupy address-register pairs on Xtensa.  */
+  xtensa_split_operand_pair (operands,
+                            CONST_DOUBLE_P (operands[1]) ? SImode : SFmode);
 }
   [(set_attr "mode" "DF")])
 
