@@ -45,9 +45,10 @@ print_relation (FILE *f, relation_kind rel)
 }
 
 // This table is used to negate the operands.  op1 REL op2 -> !(op1 REL op2).
+// Partial equivalence can't be negated, so VARYING is correct.
 static const unsigned char rr_negate_table[VREL_LAST] = {
   VREL_VARYING, VREL_UNDEFINED, VREL_GE, VREL_GT, VREL_LE, VREL_LT, VREL_NE,
-  VREL_EQ };
+  VREL_EQ, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING };
 
 // Negate the relation, as in logical negation.
 
@@ -58,9 +59,10 @@ relation_negate (relation_kind r)
 }
 
 // This table is used to swap the operands.  op1 REL op2 -> op2 REL op1.
+// Partial equivalences swap to themselves as the low N bits are equal.
 static const unsigned char rr_swap_table[VREL_LAST] = {
   VREL_VARYING, VREL_UNDEFINED, VREL_GT, VREL_GE, VREL_LT, VREL_LE, VREL_EQ,
-  VREL_NE };
+  VREL_NE, VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 };
 
 // Return the relation as if the operands were swapped.
 
@@ -71,32 +73,58 @@ relation_swap (relation_kind r)
 }
 
 // This table is used to perform an intersection between 2 relations.
+// EQ is a full equivalency, and thus replaces any partial equivalence.
+// Likewise, the higher bit PE is more "equivalent" than the lower bit version
+// and thus more restrictive.
 
 static const unsigned char rr_intersect_table[VREL_LAST][VREL_LAST] = {
 // VREL_VARYING
   { VREL_VARYING, VREL_UNDEFINED, VREL_LT, VREL_LE, VREL_GT, VREL_GE, VREL_EQ,
-    VREL_NE },
+    VREL_NE, VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 },
 // VREL_UNDEFINED
   { VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED,
+    VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED,
     VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED },
 // VREL_LT
   { VREL_LT, VREL_UNDEFINED, VREL_LT, VREL_LT, VREL_UNDEFINED, VREL_UNDEFINED,
-    VREL_UNDEFINED, VREL_LT },
+    VREL_UNDEFINED, VREL_LT,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_LE
   { VREL_LE, VREL_UNDEFINED, VREL_LT, VREL_LE, VREL_UNDEFINED, VREL_EQ,
-    VREL_EQ, VREL_LT },
+    VREL_EQ, VREL_LT,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_GT
   { VREL_GT, VREL_UNDEFINED, VREL_UNDEFINED, VREL_UNDEFINED, VREL_GT, VREL_GT,
-    VREL_UNDEFINED, VREL_GT },
+    VREL_UNDEFINED, VREL_GT,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_GE
   { VREL_GE, VREL_UNDEFINED, VREL_UNDEFINED, VREL_EQ, VREL_GT, VREL_GE,
-    VREL_EQ, VREL_GT },
+    VREL_EQ, VREL_GT,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_EQ
   { VREL_EQ, VREL_UNDEFINED, VREL_UNDEFINED, VREL_EQ, VREL_UNDEFINED, VREL_EQ,
-    VREL_EQ, VREL_UNDEFINED },
+    VREL_EQ, VREL_UNDEFINED,
+    VREL_EQ, VREL_EQ, VREL_EQ, VREL_EQ },
 // VREL_NE
   { VREL_NE, VREL_UNDEFINED, VREL_LT, VREL_LT, VREL_GT, VREL_GT,
-    VREL_UNDEFINED, VREL_NE } };
+    VREL_UNDEFINED, VREL_NE,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
+// VREL_PE8
+  { VREL_PE8, VREL_UNDEFINED, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_EQ, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 },
+// VREL_PE16
+  { VREL_PE16, VREL_UNDEFINED, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_EQ, VREL_VARYING,
+    VREL_PE16, VREL_PE16, VREL_PE32, VREL_PE64 },
+// VREL_PE32
+  { VREL_PE32, VREL_UNDEFINED, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_EQ, VREL_VARYING,
+    VREL_PE32, VREL_PE32, VREL_PE32, VREL_PE64 },
+// VREL_PE64
+  { VREL_PE64, VREL_UNDEFINED, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_EQ, VREL_VARYING,
+    VREL_PE64, VREL_PE64, VREL_PE64, VREL_PE64 } };
 
 
 // Intersect relation R1 with relation R2 and return the resulting relation.
@@ -109,32 +137,54 @@ relation_intersect (relation_kind r1, relation_kind r2)
 
 
 // This table is used to perform a union between 2 relations.
+// EQ unions with a PE to produce the same PE, and likewise whichever PE
+// has the least common bits forms the union.
 
 static const unsigned char rr_union_table[VREL_LAST][VREL_LAST] = {
 // VREL_VARYING
   { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
-    VREL_VARYING, VREL_VARYING, VREL_VARYING },
+    VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_UNDEFINED
   { VREL_VARYING, VREL_UNDEFINED, VREL_LT, VREL_LE, VREL_GT, VREL_GE,
-    VREL_EQ, VREL_NE },
+    VREL_EQ, VREL_NE, VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 },
 // VREL_LT
   { VREL_VARYING, VREL_LT, VREL_LT, VREL_LE, VREL_NE, VREL_VARYING, VREL_LE,
-    VREL_NE },
+    VREL_NE, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_LE
   { VREL_VARYING, VREL_LE, VREL_LE, VREL_LE, VREL_VARYING, VREL_VARYING,
-    VREL_LE, VREL_VARYING },
+    VREL_LE, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_GT
   { VREL_VARYING, VREL_GT, VREL_NE, VREL_VARYING, VREL_GT, VREL_GE, VREL_GE,
-    VREL_NE },
+    VREL_NE, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_GE
   { VREL_VARYING, VREL_GE, VREL_VARYING, VREL_VARYING, VREL_GE, VREL_GE,
-    VREL_GE, VREL_VARYING },
+    VREL_GE, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_EQ
   { VREL_VARYING, VREL_EQ, VREL_LE, VREL_LE, VREL_GE, VREL_GE, VREL_EQ,
-    VREL_VARYING },
+    VREL_VARYING, VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 },
 // VREL_NE
   { VREL_VARYING, VREL_NE, VREL_NE, VREL_VARYING, VREL_NE, VREL_VARYING,
-    VREL_VARYING, VREL_NE } };
+    VREL_VARYING, VREL_NE,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
+// VREL_PE8
+  { VREL_VARYING, VREL_PE8, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE8, VREL_VARYING,
+    VREL_PE8, VREL_PE8, VREL_PE8, VREL_PE8 },
+// VREL_PE16
+  { VREL_VARYING, VREL_PE16, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE16, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE16, VREL_PE16 },
+// VREL_PE32
+  { VREL_VARYING, VREL_PE32, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE32, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE32 },
+// VREL_PE64
+  { VREL_VARYING, VREL_PE64, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE64, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 } };
 
 // Union relation R1 with relation R2 and return the result.
 
@@ -147,32 +197,57 @@ relation_union (relation_kind r1, relation_kind r2)
 
 // This table is used to determine transitivity between 2 relations.
 // (A relation0 B) and (B relation1 C) implies  (A result C)
+// Chaining two partial equivalences leaves only the bits both agree on, ie
+// the narrower of the two.
 
 static const unsigned char rr_transitive_table[VREL_LAST][VREL_LAST] = {
 // VREL_VARYING
   { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
-    VREL_VARYING, VREL_VARYING, VREL_VARYING },
+    VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_UNDEFINED
   { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
-    VREL_VARYING, VREL_VARYING, VREL_VARYING },
+    VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_LT
   { VREL_VARYING, VREL_VARYING, VREL_LT, VREL_LT, VREL_VARYING, VREL_VARYING,
-    VREL_LT, VREL_VARYING },
+    VREL_LT, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_LE
   { VREL_VARYING, VREL_VARYING, VREL_LT, VREL_LE, VREL_VARYING, VREL_VARYING,
-    VREL_LE, VREL_VARYING },
+    VREL_LE, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_GT
   { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_GT, VREL_GT,
-    VREL_GT, VREL_VARYING },
+    VREL_GT, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_GE
   { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_GT, VREL_GE,
-    VREL_GE, VREL_VARYING },
+    VREL_GE, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
 // VREL_EQ
   { VREL_VARYING, VREL_VARYING, VREL_LT, VREL_LE, VREL_GT, VREL_GE, VREL_EQ,
-    VREL_VARYING },
+    VREL_NE, VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 },
 // VREL_NE
   { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
-    VREL_VARYING, VREL_VARYING, VREL_VARYING } };
+    VREL_VARYING, VREL_NE, VREL_VARYING,
+    VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING },
+// VREL_PE8
+  { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE8, VREL_VARYING,
+    VREL_PE8, VREL_PE8, VREL_PE8, VREL_PE8 },
+// VREL_PE16
+  { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE16, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE16, VREL_PE16 },
+// VREL_PE32
+  { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE32, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE32 },
+// VREL_PE64
+  { VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING, VREL_VARYING,
+    VREL_VARYING, VREL_PE64, VREL_VARYING,
+    VREL_PE8, VREL_PE16, VREL_PE32, VREL_PE64 } };
 
 // Apply transitive operation between relation R1 and relation R2, and
 // return the resulting relation, if any.
@@ -317,8 +392,8 @@ equiv_oracle::equiv_oracle ()
   m_equiv_set = BITMAP_ALLOC (&m_bitmaps);
   bitmap_tree_view (m_equiv_set);
   obstack_init (&m_chain_obstack);
-  m_self_equiv.create (0);
-  m_self_equiv.safe_grow_cleared (num_ssa_names + 1);
+  m_name_info.create (0);
+  m_name_info.safe_grow_cleared (num_ssa_names + 1);
   m_partial.create (0);
   m_partial.safe_grow_cleared (num_ssa_names + 1);
   // Create a bitmap to avoid registering multiple equivalences from a LHS.
@@ -332,7 +407,7 @@ equiv_oracle::equiv_oracle ()
 equiv_oracle::~equiv_oracle ()
 {
   m_partial.release ();
-  m_self_equiv.release ();
+  m_name_info.release ();
   obstack_free (&m_chain_obstack, NULL);
   m_equiv.release ();
   bitmap_obstack_release (&m_bitmaps);
@@ -451,6 +526,27 @@ equiv_oracle::partial_equiv (tree ssa1, tree ssa2, tree *base) const
   return VREL_VARYING;
 }
 
+void
+equiv_oracle::register_equiv_block (unsigned v, unsigned bbi)
+{
+  if (v >= m_name_info.length ())
+    m_name_info.safe_grow_cleared (num_ssa_names + 1);
+
+  if (!m_name_info[v].m_block_list)
+    m_name_info[v].m_block_list = BITMAP_ALLOC (&m_bitmaps);
+
+  bitmap_set_bit (m_name_info[v].m_block_list, bbi);
+}
+
+void
+equiv_oracle::register_equiv_block (const_bitmap names, basic_block bb)
+{
+  bitmap_iterator bi;
+  unsigned v;
+
+  EXECUTE_IF_SET_IN_BITMAP (names, 0, v, bi)
+    register_equiv_block (v, bb->index);
+}
 
 // Find and return the equivalency set for SSA along the dominators of BB.
 // This is the external API.
@@ -465,15 +561,15 @@ equiv_oracle::equiv_set (tree ssa, basic_block bb)
 
   // Otherwise return a cached equiv set containing just this SSA.
   unsigned v = SSA_NAME_VERSION (ssa);
-  if (v >= m_self_equiv.length ())
-    m_self_equiv.safe_grow_cleared (num_ssa_names + 1);
+  if (v >= m_name_info.length ())
+    m_name_info.safe_grow_cleared (num_ssa_names + 1);
 
-  if (!m_self_equiv[v])
+  if (!m_name_info[v].m_self_equiv)
     {
-      m_self_equiv[v] = BITMAP_ALLOC (&m_bitmaps);
-      bitmap_set_bit (m_self_equiv[v], v);
+      m_name_info[v].m_self_equiv = BITMAP_ALLOC (&m_bitmaps);
+      bitmap_set_bit (m_name_info[v].m_self_equiv, v);
     }
-  return m_self_equiv[v];
+  return m_name_info[v].m_self_equiv;
 }
 
 // Query if there is a relation (equivalence) between 2 SSA_NAMEs.
@@ -549,6 +645,8 @@ equiv_oracle::register_equiv (basic_block bb, unsigned v, equiv_chain *equiv)
     {
       bitmap_set_bit (equiv->m_names, v);
       bitmap_set_bit (m_equiv[bb->index]->m_names, v);
+      // Add BB to V.
+      register_equiv_block (v, bb->index);
       return NULL;
     }
 
@@ -557,6 +655,8 @@ equiv_oracle::register_equiv (basic_block bb, unsigned v, equiv_chain *equiv)
   bitmap b = BITMAP_ALLOC (&m_bitmaps);
   valid_equivs (b, equiv->m_names, bb);
   bitmap_set_bit (b, v);
+  // Add BB to the all the equiv names.
+  register_equiv_block (b, bb);
   return b;
 }
 
@@ -578,8 +678,12 @@ equiv_oracle::register_equiv (basic_block bb, equiv_chain *equiv_1,
       if (equiv_2->m_bb == bb)
 	bitmap_clear (equiv_2->m_names);
       else
-	// Ensure the new names are in the summary for BB.
-	bitmap_ior_into (m_equiv[bb->index]->m_names, equiv_1->m_names);
+	{
+	  // Ensure the new names are in the summary for BB.
+	  bitmap_ior_into (m_equiv[bb->index]->m_names, equiv_1->m_names);
+	  // Add BB to the names in equiv2.
+	  register_equiv_block (equiv_2->m_names, bb);
+	}
       return NULL;
     }
   // If equiv_2 is in BB, use it for the combined set.
@@ -588,6 +692,8 @@ equiv_oracle::register_equiv (basic_block bb, equiv_chain *equiv_1,
       valid_equivs (equiv_2->m_names, equiv_1->m_names, bb);
       // Ensure the new names are in the summary.
       bitmap_ior_into (m_equiv[bb->index]->m_names, equiv_2->m_names);
+      // Add BB to the names in equiv1.
+      register_equiv_block (equiv_1->m_names, bb);
       return NULL;
     }
 
@@ -595,6 +701,8 @@ equiv_oracle::register_equiv (basic_block bb, equiv_chain *equiv_1,
   bitmap b = BITMAP_ALLOC (&m_bitmaps);
   valid_equivs (b, equiv_1->m_names, bb);
   valid_equivs (b, equiv_2->m_names, bb);
+  // Add BB to the all the equiv names.
+  register_equiv_block (b, bb);
   return b;
 }
 
@@ -620,6 +728,41 @@ equiv_oracle::register_initial_def (tree ssa)
   bitmap_set_bit (equiv_set, v);
   add_equiv_to_block (bb, equiv_set);
 }
+
+// Clear the equivalence lists and partial equivalencs for NAME.
+
+void
+equiv_oracle::clear (tree name)
+{
+  unsigned v = SSA_NAME_VERSION (name);
+  // Remove NAME from any blocks it is an equivalence in.
+  if (bitmap_bit_p (m_equiv_set, v))
+    {
+      gcc_checking_assert (m_name_info[v].m_block_list);
+      bitmap_iterator bi;
+      unsigned bbi;
+
+      EXECUTE_IF_SET_IN_BITMAP (m_name_info[v].m_block_list, 0, bbi, bi)
+	{
+	  if (bbi >= m_equiv.length ())
+	    break;
+	  if (!m_equiv[bbi])
+	    continue;
+	  equiv_chain *ptr = m_equiv[bbi]->find (v);
+	  if (ptr)
+	    {
+	      bitmap_clear_bit (ptr->m_names, v);
+	      bitmap_clear_bit (m_equiv[bbi]->m_names, v);
+	    }
+	}
+      bitmap_clear_bit (m_equiv_set, v);
+      bitmap_clear (m_name_info[v].m_block_list);
+    }
+  // Eliminate any partial equivs.
+  if (v < m_partial.length ())
+    m_partial[v].members = NULL;
+}
+
 
 // Register an equivalence between SSA1 and SSA2 in block BB.
 // The equivalence oracle maintains a vector of equivalencies indexed by basic
@@ -715,6 +858,8 @@ equiv_oracle::add_equiv_to_block (basic_block bb, bitmap equiv_set)
   ptr->m_next = m_equiv[bb->index]->m_next;
   m_equiv[bb->index]->m_next = ptr;
   bitmap_ior_into (m_equiv[bb->index]->m_names, equiv_set);
+  // Add BB to the equiv set.
+  register_equiv_block (equiv_set, bb);
 }
 
 // Make sure the BB vector is big enough and grow it if needed.
@@ -1067,6 +1212,8 @@ dom_oracle::dom_oracle (bool do_trans_p)
   m_relations.create (0);
   m_relations.safe_grow_cleared (last_basic_block_for_fn (cfun) + 1);
   m_relation_set = BITMAP_ALLOC (&m_bitmaps);
+  m_block_list.create (0);
+  m_block_list.safe_grow_cleared (num_ssa_names + 1);
   m_tmp = BITMAP_ALLOC (&m_bitmaps);
   m_tmp2 = BITMAP_ALLOC (&m_bitmaps);
 }
@@ -1075,7 +1222,63 @@ dom_oracle::dom_oracle (bool do_trans_p)
 
 dom_oracle::~dom_oracle ()
 {
+  m_block_list.release ();
   m_relations.release ();
+}
+
+// Remove any relations with NAME from this list.
+
+void
+relation_chain_head::clear (tree name)
+{
+  unsigned v = SSA_NAME_VERSION (name);
+  if (!m_names || !bitmap_bit_p (m_names, v))
+    return;
+
+  relation_chain *ptr, *last = NULL;;
+
+  for (ptr = m_head; ptr; ptr = ptr->m_next)
+    {
+      tree op1 = ptr->op1 ();
+      tree op2 = ptr->op2 ();
+      // Delink any elements with NAME.
+      if (op1 == name || op2 == name)
+	{
+	  if (!last)
+	    m_head = ptr->m_next;
+	  else
+	    last->m_next = ptr->m_next;
+	  m_num_relations--;
+	}
+      else
+	last = ptr;
+    }
+  // And remove name from the possible relations in this block bitfield.
+  bitmap_clear_bit (m_names, v);
+}
+
+// Remove any relations involving NAME from the DOM oracle
+
+void
+dom_oracle::clear (tree name)
+{
+  equiv_oracle::clear (name);
+  unsigned v = SSA_NAME_VERSION (name);
+  if (bitmap_bit_p (m_relation_set, v))
+    {
+      gcc_checking_assert (m_block_list[v]);
+      bitmap_iterator bi;
+      unsigned bbi;
+
+      EXECUTE_IF_SET_IN_BITMAP (m_block_list[v], 0, bbi, bi)
+	{
+	  if (bbi >= m_relations.length())
+	    break;
+	  m_relations[bbi].clear (name);
+	}
+      bitmap_clear_bit (m_relation_set, v);
+      bitmap_clear (m_block_list[v]);
+    }
 }
 
 // Register relation K between ssa_name OP1 and OP2 on STMT.
@@ -1166,6 +1369,10 @@ dom_oracle::record (basic_block bb, relation_kind k, tree op1, tree op2)
   if (op1 == op2)
     return false;
 
+  // Do not register an impossible relation.
+  if (k == VREL_UNDEFINED)
+    return false;
+
   // Equivalencies are handled by the equivalence oracle.
   if (relation_equiv_p (k))
     return equiv_oracle::record (bb, k, op1, op2);
@@ -1182,6 +1389,18 @@ dom_oracle::record (basic_block bb, relation_kind k, tree op1, tree op2)
 	register_transitives (bb, *ptr);
       return ptr != NULL;
     }
+}
+
+void
+dom_oracle::record_relation_block (unsigned v, unsigned bbi)
+{
+  if (v>= m_block_list.length ())
+    m_block_list.safe_grow_cleared (num_ssa_names + 1);
+
+  if (!m_block_list[v])
+    m_block_list[v] = BITMAP_ALLOC (&m_bitmaps);
+
+  bitmap_set_bit (m_block_list[v], bbi);
 }
 
 // Register relation K between OP1 and OP2 in block BB by creating a new
@@ -1221,6 +1440,8 @@ dom_oracle::create_relation_in_bb (basic_block bb, relation_kind k, tree op1,
   bitmap_set_bit (bm, v2);
   bitmap_set_bit (m_relation_set, v1);
   bitmap_set_bit (m_relation_set, v2);
+  record_relation_block (v1, bbi);
+  record_relation_block (v2, bbi);
 
   ptr = (relation_chain *) obstack_alloc (&m_chain_obstack,
 					  sizeof (relation_chain));
@@ -1239,7 +1460,9 @@ relation_chain *
 dom_oracle::search_and_merge_relation (basic_block bb, relation_kind k,
 				       tree op1, tree op2)
 {
-  gcc_checking_assert (k != VREL_VARYING && k != VREL_EQ);
+  // Check for invalid relations to register.
+  gcc_checking_assert (k != VREL_VARYING && k != VREL_UNDEFINED
+		       && k != VREL_EQ);
 
   relation_chain *ptr;
   relation_kind curr = find_relation_block (bb->index, op1, op2, &ptr);
@@ -1247,6 +1470,11 @@ dom_oracle::search_and_merge_relation (basic_block bb, relation_kind k,
   // If there is an existing relation in this block, just intersect with it.
   if (curr != VREL_VARYING)
     {
+      // If K contradicts what is already recorded, the block is unreachable.
+      // Leave the existing relation alone rather than replacing it with
+      // UNDEFINED, matching what the dominator merge below does.
+      if (relation_intersect (curr, k) == VREL_UNDEFINED)
+	return NULL;
       // If there was no change, return no record.
       value_relation vr (k, op1, op2);
       if (!ptr->intersect (vr))
@@ -1652,17 +1880,17 @@ dom_oracle::query (basic_block bb, tree ssa1, tree ssa2)
   if (bitmap_bit_p (equiv1, v2) && bitmap_bit_p (equiv2, v1))
     return VREL_EQ;
 
-  kind = partial_equiv (ssa1, ssa2);
-  if (kind != VREL_VARYING)
-    return kind;
-
-  // Initially look for a direct relationship and just return that.
+  // A statement such as c = a & 0xff makes a partial equivalence between
+  // c and a, and an ordinary comparison can then relate the same pair.
+  // If both exist, prefer the relation, so look for that first.
   kind = find_relation_dom (bb, ssa1, ssa2);
-  if (kind != VREL_VARYING)
-    return kind;
+  // If no direct relation exists, try the query using the equivalence sets.
+  if (kind == VREL_VARYING)
+    kind = query (bb, equiv1, equiv2);
 
-  // Query using the equivalence sets.
-  kind = query (bb, equiv1, equiv2);
+  // Finally look for partial equivalences.
+  if (kind == VREL_VARYING)
+    kind = partial_equiv (ssa1, ssa2);
   return kind;
 }
 
@@ -1726,6 +1954,22 @@ path_oracle::~path_oracle ()
 {
   obstack_free (&m_chain_obstack, NULL);
   bitmap_obstack_release (&m_bitmaps);
+}
+
+// Clear any range info and relations associated with NAME.
+
+void
+path_oracle::clear (tree name)
+{
+  if (m_root)
+    m_root->clear (name);
+
+  m_relations.clear (name);
+
+  unsigned v = SSA_NAME_VERSION (name);
+  equiv_chain *ptr = m_equiv.find (v);
+  if (ptr)
+    bitmap_clear_bit (ptr->m_names, v);
 }
 
 // Return the equiv set for SSA, and if there isn't one, check for equivs
@@ -1834,9 +2078,21 @@ path_oracle::record (basic_block bb, relation_kind k, tree ssa1, tree ssa2)
   if (ssa1 == ssa2)
     return false;
 
+  // Partial equivalences are tracked in the root equivalence oracle rather
+  // than on the path.  Registering a partial equivalence in the path would
+  // cause normal relations to collapse to VARYING.
+  if (relation_partial_equiv_p (k))
+    return false;
+
   relation_kind curr = query (bb, ssa1, ssa2);
-  if (curr != VREL_VARYING)
+  // Likewise, a partial equivalency result should not be combined with K
+  // or the result drops to VARYING.
+  if (curr != VREL_VARYING && !relation_partial_equiv_p (curr))
     k = relation_intersect (curr, k);
+
+  // Do not register an impossible relation.
+  if (k == VREL_UNDEFINED)
+    return false;
 
   bool ret;
   if (k == VREL_EQ)
@@ -2043,15 +2299,48 @@ relation_tests ()
 {
   // rr_*_table tables use unsigned char rather than relation_kind.
   ASSERT_LT (VREL_LAST, UCHAR_MAX);
-  // Verify commutativity of relation_intersect and relation_union.
-  for (relation_kind r1 = VREL_VARYING; r1 < VREL_PE8;
+  for (relation_kind r1 = VREL_VARYING; r1 < VREL_LAST;
        r1 = relation_kind (r1 + 1))
-    for (relation_kind r2 = VREL_VARYING; r2 < VREL_PE8;
-	 r2 = relation_kind (r2 + 1))
-      {
-	ASSERT_EQ (relation_intersect (r1, r2), relation_intersect (r2, r1));
-	ASSERT_EQ (relation_union (r1, r2), relation_union (r2, r1));
-      }
+    {
+      // Swapping the operands twice is a no-op.
+      ASSERT_EQ (relation_swap (relation_swap (r1)), r1);
+
+      // VARYING intersect X is X.
+      // UNDEFINED intersect X is UNDEFINED.
+      ASSERT_EQ (relation_intersect (VREL_VARYING, r1), r1);
+      ASSERT_EQ (relation_intersect (VREL_UNDEFINED, r1), VREL_UNDEFINED);
+
+      // UNDEFINED union X is X.
+      // VARYING union X is VARYING.
+      ASSERT_EQ (relation_union (VREL_UNDEFINED, r1), r1);
+      ASSERT_EQ (relation_union (VREL_VARYING, r1), VREL_VARYING);
+
+      // Verify commutativity of relation_intersect and relation_union.
+      for (relation_kind r2 = VREL_VARYING; r2 < VREL_LAST;
+	   r2 = relation_kind (r2 + 1))
+	{
+	  ASSERT_EQ (relation_intersect (r1, r2), relation_intersect (r2, r1));
+	  ASSERT_EQ (relation_union (r1, r2), relation_union (r2, r1));
+	}
+    }
+
+  // Verify partial equivalence properties.
+  for (relation_kind r1 = VREL_PE8; r1 <= VREL_PE64;
+       r1 = relation_kind (r1 + 1))
+    {
+      ASSERT_EQ (relation_swap (r1), r1);
+      ASSERT_EQ (relation_intersect (VREL_EQ, r1), VREL_EQ);
+      ASSERT_EQ (relation_union (VREL_EQ, r1), r1);
+      ASSERT_EQ (relation_transitive (VREL_EQ, r1), r1);
+      ASSERT_EQ (relation_transitive (r1, VREL_EQ), r1);
+      for (relation_kind r2 = VREL_PE8; r2 <= VREL_PE64;
+	   r2 = relation_kind (r2 + 1))
+	{
+	  ASSERT_EQ (relation_intersect (r1, r2), MAX (r1, r2));
+	  ASSERT_EQ (relation_union (r1, r2), pe_min (r1, r2));
+	  ASSERT_EQ (relation_transitive (r1, r2), pe_min (r1, r2));
+	}
+    }
 }
 
 } // namespace selftest

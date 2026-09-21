@@ -6700,12 +6700,12 @@ build_vect_cond_expr (code_helper code, tree vop[3], tree mask,
    may be different from VECTYPE_IN, either in base type or vectype lanes,
    lane-reducing operation is the case.  This function check if it is possible,
    and how to perform partial vectorization on the operation in the context
-   of LOOP_VINFO.  */
+   of LOOP_VINFO.  It returns whether partial vectors are possible.  The
+   caller is responsible to register the usage appropriately.  */
 
-static void
+static bool
 vect_reduction_update_partial_vector_usage (loop_vec_info loop_vinfo,
 					    vect_reduc_info reduc_info,
-					    slp_tree slp_node,
 					    code_helper code, tree type,
 					    tree vectype_in)
 {
@@ -6750,18 +6750,8 @@ vect_reduction_update_partial_vector_usage (loop_vec_info loop_vinfo,
       LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
     }
   else
-    {
-      internal_fn mask_reduc_fn
-			= get_masked_reduction_fn (reduc_fn, vectype_in);
-      vec_loop_masks *masks = &LOOP_VINFO_MASKS (loop_vinfo);
-      vec_loop_lens *lens = &LOOP_VINFO_LENS (loop_vinfo);
-      unsigned nvectors = vect_get_num_copies (loop_vinfo, slp_node);
-
-      if (mask_reduc_fn == IFN_MASK_LEN_FOLD_LEFT_PLUS)
-	vect_record_loop_len (loop_vinfo, lens, nvectors, vectype_in, 1);
-      else
-	vect_record_loop_mask (loop_vinfo, masks, nvectors, vectype_in, NULL);
-    }
+    return true;
+  return false;
 }
 
 /* Check if STMT_INFO is a lane-reducing operation that can be vectorized in
@@ -6862,9 +6852,39 @@ vectorizable_lane_reducing (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
   tree vectype_in = SLP_TREE_VECTYPE (node_in);
   gcc_assert (vectype_in);
 
-  /* Compute number of effective vector statements for costing.  */
-  unsigned int ncopies_for_cost = vect_get_num_copies (loop_vinfo, node_in);
+  /* Compute number of effective vector statements for costing from the
+     number of input lanes allow for excess lanes in the last input vector.  */
+  unsigned int ncopies_for_cost, excess_elts;
+  if (!vect_get_num_copies_for_invariant (loop_vinfo, node_in,
+					  &ncopies_for_cost,
+					  &excess_elts))
+    {
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			 "incompatible vector types for invariants\n");
+      return false;
+    }
   gcc_assert (ncopies_for_cost >= 1);
+
+  if (LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
+    {
+      enum tree_code code = gimple_assign_rhs_code (stmt);
+      if (vect_reduction_update_partial_vector_usage (loop_vinfo, reduc_info,
+						      code, type, vectype_in))
+	{
+	  internal_fn reduc_fn = VECT_REDUC_INFO_FN (reduc_info);
+	  internal_fn mask_reduc_fn
+	    = get_masked_reduction_fn (reduc_fn, vectype_in);
+	  vec_loop_masks *masks = &LOOP_VINFO_MASKS (loop_vinfo);
+	  vec_loop_lens *lens = &LOOP_VINFO_LENS (loop_vinfo);
+	  if (mask_reduc_fn == IFN_MASK_LEN_FOLD_LEFT_PLUS)
+	    vect_record_loop_len (loop_vinfo, lens, ncopies_for_cost,
+				  vectype_in, 1);
+	  else
+	    vect_record_loop_mask (loop_vinfo, masks, ncopies_for_cost,
+				   vectype_in, NULL);
+	}
+    }
 
   if (vect_is_emulated_mixed_dot_prod (slp_node))
     {
@@ -6884,14 +6904,6 @@ vectorizable_lane_reducing (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
 
   record_stmt_cost (cost_vec, (int) ncopies_for_cost, vector_stmt, slp_node,
 		    0, vect_body);
-
-  if (LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
-    {
-      enum tree_code code = gimple_assign_rhs_code (stmt);
-      vect_reduction_update_partial_vector_usage (loop_vinfo, reduc_info,
-						  node_in, code, type,
-						  vectype_in);
-    }
 
   /* Transform via vect_transform_reduction.  */
   SLP_TREE_TYPE (slp_node) = reduc_vec_info_type;
@@ -7855,10 +7867,22 @@ vectorizable_reduction (loop_vec_info loop_vinfo,
   else
     {
       STMT_VINFO_DEF_TYPE (tem) = vect_reduction_def;
-      if (LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
-	vect_reduction_update_partial_vector_usage (loop_vinfo, reduc_info,
-						    slp_node, op.code, op.type,
-						    vectype_in);
+      if (LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo)
+	  && vect_reduction_update_partial_vector_usage (loop_vinfo, reduc_info,
+							 op.code, op.type,
+							 vectype_in))
+	{
+	  internal_fn reduc_fn = VECT_REDUC_INFO_FN (reduc_info);
+	  internal_fn mask_reduc_fn
+	    = get_masked_reduction_fn (reduc_fn, vectype_in);
+	  vec_loop_masks *masks = &LOOP_VINFO_MASKS (loop_vinfo);
+	  vec_loop_lens *lens = &LOOP_VINFO_LENS (loop_vinfo);
+	  if (mask_reduc_fn == IFN_MASK_LEN_FOLD_LEFT_PLUS)
+	    vect_record_loop_len (loop_vinfo, lens, ncopies, vectype_in, 1);
+	  else
+	    vect_record_loop_mask (loop_vinfo, masks, ncopies,
+				   vectype_in, NULL);
+	}
     }
   return true;
 }
@@ -7956,7 +7980,6 @@ vect_transform_reduction (loop_vec_info loop_vinfo,
 {
   tree vectype_out = SLP_TREE_VECTYPE (slp_node);
   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
-  unsigned vec_num;
 
   vect_reduc_info reduc_info = info_for_reduction (loop_vinfo, slp_node);
 
@@ -7979,8 +8002,6 @@ vect_transform_reduction (loop_vec_info loop_vinfo,
   tree vectype_in = SLP_TREE_VECTYPE (slp_node);
   if (lane_reducing_op_p (op.code))
     vectype_in = SLP_TREE_VECTYPE (SLP_TREE_CHILDREN (slp_node)[0]);
-
-  vec_num = vect_get_num_copies (loop_vinfo, SLP_TREE_CHILDREN (slp_node)[0]);
 
   code_helper code = canonicalize_code (op.code, op.type);
   internal_fn cond_fn
@@ -8071,6 +8092,7 @@ vect_transform_reduction (loop_vec_info loop_vinfo,
 
   /* For single def-use cycles get one copy of the vectorized reduction
      definition.  */
+  unsigned vec_in_num = vec_oprnds[reduc_index == 0 ? 1 : 0].length ();
   if (single_defuse_cycle)
     {
       vect_get_vec_defs (loop_vinfo, slp_node,
@@ -8160,44 +8182,6 @@ vect_transform_reduction (loop_vec_info loop_vinfo,
 
       tree reduc_vectype_in = vectype_in;
       gcc_assert (reduc_vectype_in);
-
-      unsigned effec_reduc_ncopies
-	= vect_get_num_copies (loop_vinfo, SLP_TREE_CHILDREN (slp_node)[0]);
-
-      gcc_assert (effec_ncopies <= effec_reduc_ncopies);
-
-      if (effec_ncopies < effec_reduc_ncopies)
-	{
-	  /* Find suitable def-use cycles to generate vectorized statements
-	     into, and reorder operands based on the selection.  */
-	  unsigned curr_pos = VECT_REDUC_INFO_RESULT_POS (reduc_info);
-	  unsigned next_pos = (curr_pos + effec_ncopies) % effec_reduc_ncopies;
-
-	  gcc_assert (curr_pos < effec_reduc_ncopies);
-	  VECT_REDUC_INFO_RESULT_POS (reduc_info) = next_pos;
-
-	  if (curr_pos)
-	    {
-	      unsigned count = effec_reduc_ncopies - effec_ncopies;
-	      unsigned start = curr_pos - count;
-
-	      if ((int) start < 0)
-		{
-		  count = curr_pos;
-		  start = 0;
-		}
-
-	      for (unsigned i = 0; i < op.num_ops - 1; i++)
-		{
-		  for (unsigned j = effec_ncopies; j > start; j--)
-		    {
-		      unsigned k = j - 1;
-		      std::swap (vec_oprnds[i][k], vec_oprnds[i][k + count]);
-		      gcc_assert (!vec_oprnds[i][k]);
-		    }
-		}
-	    }
-	}
     }
 
   bool emulated_mixed_dot_prod = vect_is_emulated_mixed_dot_prod (slp_node);
@@ -8235,7 +8219,7 @@ vect_transform_reduction (loop_vec_info loop_vinfo,
 	  gcc_assert (!lane_reducing);
 
 	  tree mask = vect_get_loop_mask (loop_vinfo, gsi, masks,
-					  vec_num, vectype_in,
+					  vec_in_num, vectype_in,
 					  mask_index++);
 	  gcall *call;
 	  if (code.is_internal_fn () && cond_fn_p)
@@ -8265,7 +8249,7 @@ vect_transform_reduction (loop_vec_info loop_vinfo,
 	  if (masked_loop_p && mask_by_cond_expr)
 	    {
 	      tree mask = vect_get_loop_mask (loop_vinfo, gsi, masks,
-					      vec_num, vectype_in,
+					      vec_in_num, vectype_in,
 					      mask_index++);
 	      build_vect_cond_expr (code, vop, mask, gsi);
 	    }

@@ -1,3 +1,46 @@
+2026-09-18  Jakub Jelinek  <jakub@redhat.com>
+
+	* makeucnid.cc (write_copyright): Update Unicode Copyright years.
+	* makeuname2c.cc (generated_ranges): Adjust Unicode version from 17.0
+	to 18.0.  Add JURCHEN CHARACTER- and SMALL SEAL CHARACTER- generated
+	ranges, adjust indexes in following entries.
+	(write_copyright): Update Unicode Copyright years.
+	* generated_cpp_wcwidth.h: Regenerated.
+	* ucnid.h: Regenerated.
+	* uname2c.h: Regenerated.
+
+2026-09-02  Wilco Dijkstra  <wilco.dijkstra@arm.com>
+
+	* lex.cc (search_line_fast): Optimized Arm implementation.
+
+2026-09-01  Alexey Klimkin  <alexey.klimkin@intel.com>
+
+	PR c++/127097
+	* files.cc (_cpp_find_header_unit): Close descriptor zero and set
+	the closed descriptor sentinel to -1.
+
+2026-08-29  Kael Andrew Alonzo Franco  <kaelfandrew@gmail.com>
+
+	PR middle-end/125507
+	* include/cpplib.h (struct cpp_token): Remove ENUM_BITFIELD.
+	(struct cpp_hashnode): Ditto.
+	* include/line-map.h (struct line_map_ordinary): Ditto.
+
+2026-08-21  Wilco Dijkstra  <wilco.dijkstra@arm.com>
+
+	* lex.cc (search_line_neon): New optimized AdvSIMD implementation.
+
+2026-08-20  Wilco Dijkstra  <wilco.dijkstra@arm.com>
+
+	* lex.cc (search_line_sve): Improve.
+
+2026-08-19  Kyrylo Tkachov  <ktkachov@nvidia.com>
+
+	PR target/126935
+	* lex.cc (HWCAP_SVE): Define if not already defined.
+	(init_vectorized_lexer): Require HWCAP_SVE as well as
+	HWCAP2_SVE2.
+
 2026-08-13  Kyrylo Tkachov  <ktkachov@nvidia.com>
 
 	* configure.ac: Test whether the AArch64 SVE2 lexer can be built.

@@ -1015,7 +1015,7 @@ tombstone_subsequence_p (const vector<unsigned>& sub,
 	if (yitr == yend)
 	  return false;
       }
-    else if (*yitr != *xitr)
+    else if (yitr == yend || *yitr != *xitr)
       return false;
 
   yitr = find_if_not (yitr, yend, tombstone_p);
@@ -3215,9 +3215,6 @@ find_prime_paths (function_info *fn)
     }
 
   vec<vec<int>> prime_paths (struct graph*, size_t);
-  /* TODO: Pass extra information in the PATH_TAG section.  In case
-     that is empty this might still need to be tunable should the
-     coverage be requested without instrumentation.  */
   vec<vec<int>> paths = prime_paths (cfg, (size_t)-1);
   fn->paths.paths.reserve (paths.length ());
   for (vec<int> &path : paths)
@@ -3318,7 +3315,7 @@ add_condition_counts (coverage_info *coverage, const block_info *block)
 static void
 add_path_counts (coverage_info &coverage, const function_info &fn)
 {
-  coverage.paths += fn.paths.path_count ();
+  coverage.paths += fn.paths.paths.size ();
   coverage.paths_covered += fn.paths.covered_paths ();
   coverage.paths_suppressed += fn.paths.suppressed_count ();
 }
@@ -3424,7 +3421,7 @@ function_summary (const coverage_info *coverage)
   else
     fnotice (stdout, "No branches\n");
 
-  if (coverage->calls && coverage->calls == 0)
+  if (coverage->calls && coverage->calls_suppressed == 0)
     fnotice (stdout, "Calls executed:%s of %d\n",
 	     format_gcov (coverage->calls_executed, coverage->calls, 2),
 	     coverage->calls);
@@ -3444,7 +3441,7 @@ function_summary (const coverage_info *coverage)
 		 format_gcov (coverage->conditions_covered,
 			      coverage->conditions, 2),
 		 coverage->conditions);
-      if (coverage->conditions && coverage->conditions_suppressed > 0)
+      else if (coverage->conditions && coverage->conditions_suppressed > 0)
 	fnotice (stdout, "Condition outcomes covered:%s of %d"
 		 " (%d of %d suppressed)\n",
 		 format_gcov (coverage->conditions_covered,

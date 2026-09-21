@@ -3047,6 +3047,28 @@ dump_generic_node (pretty_printer *pp, tree node, int spc, dump_flags_t flags,
 	widest_int curidx;
 	if (flags & TDF_GIMPLE)
 	  {
+	    if (TREE_CLOBBER_P (node))
+	      {
+		pp_string (pp, "__CLOBBER");
+		switch (CLOBBER_KIND (node))
+		  {
+		  case CLOBBER_STORAGE_BEGIN:
+		    pp_string (pp, "(bos)");
+		    break;
+		  case CLOBBER_STORAGE_END:
+		    pp_string (pp, "(eos)");
+		    break;
+		  case CLOBBER_OBJECT_BEGIN:
+		    pp_string (pp, "(bob)");
+		    break;
+		  case CLOBBER_OBJECT_END:
+		    pp_string (pp, "(eob)");
+		    break;
+		  default:
+		    break;
+		  }
+		break;
+	      }
 	    pp_string (pp, "_Literal (");
 	    dump_generic_node (pp, TREE_TYPE (node), spc, flags, false);
 	    pp_string (pp, ") ");
@@ -5256,34 +5278,6 @@ dump_function_header (FILE *dump_file, tree fdecl, dump_flags_t flags)
     }
   else
     fprintf (dump_file, ")\n\n");
-}
-
-/* Dump double_int D to pretty_printer PP.  UNS is true
-   if D is unsigned and false otherwise.  */
-void
-pp_double_int (pretty_printer *pp, double_int d, bool uns)
-{
-  if (d.fits_shwi ())
-    pp_wide_integer (pp, d.low);
-  else if (d.fits_uhwi ())
-    pp_unsigned_wide_integer (pp, d.low);
-  else
-    {
-      unsigned HOST_WIDE_INT low = d.low;
-      HOST_WIDE_INT high = d.high;
-      if (!uns && d.is_negative ())
-	{
-	  pp_minus (pp);
-	  high = ~high + !low;
-	  low = -low;
-	}
-      /* Would "%x%0*x" or "%x%*0x" get zero-padding on all
-	 systems?  */
-      sprintf (pp_buffer (pp)->m_digit_buffer,
-	       HOST_WIDE_INT_PRINT_DOUBLE_HEX,
-	       (unsigned HOST_WIDE_INT) high, low);
-      pp_string (pp, pp_buffer (pp)->m_digit_buffer);
-    }
 }
 
 #if __GNUC__ >= 10

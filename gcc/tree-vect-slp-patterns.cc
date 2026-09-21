@@ -277,7 +277,6 @@ vect_build_swap_evenodd_node (slp_tree node)
   SLP_TREE_CHILDREN (vnode).quick_push (node);
   SLP_TREE_REF_COUNT (vnode) = 1;
   SLP_TREE_LANES (vnode) = SLP_TREE_LANES (node);
-  SLP_TREE_REPRESENTATIVE (vnode) = SLP_TREE_REPRESENTATIVE (node);
   SLP_TREE_REF_COUNT (node)++;
   return vnode;
 }
@@ -484,15 +483,23 @@ class complex_pattern : public vect_pattern
 {
   protected:
     auto_vec<slp_tree> m_workset;
+    stmt_vec_info m_rep;
+
     complex_pattern (slp_tree *node, vec<slp_tree> *m_ops, internal_fn ifn)
       : vect_pattern (node, m_ops, ifn)
     {
+      /* ???  We should not have to guess here, analysis should have
+	 it and pass it as CTOR argument.  */
+      if (SLP_TREE_PERMUTE_P (*node))
+	m_rep = SLP_TREE_REPRESENTATIVE (SLP_TREE_CHILDREN (*node)[0]);
+      else
+	m_rep = SLP_TREE_REPRESENTATIVE (*node);
       this->m_workset.safe_push (*node);
     }
 
-  public:
-    void build (vec_info *) override;
+    void build_common (vec_info *);
 
+  public:
     static internal_fn
     matches (complex_operation_t op, slp_tree_to_load_perm_map_t *, slp_tree *,
 	     vec<slp_tree> *);
@@ -519,10 +526,8 @@ class complex_pattern : public vect_pattern
 */
 
 void
-complex_pattern::build (vec_info *vinfo)
+complex_pattern::build_common (vec_info *vinfo)
 {
-  stmt_vec_info stmt_info;
-
   auto_vec<tree> args;
   args.create (this->m_num_args);
   args.quick_grow_cleared (this->m_num_args);
@@ -535,8 +540,7 @@ complex_pattern::build (vec_info *vinfo)
   FOR_EACH_VEC_ELT (this->m_workset, ix, node)
     {
       /* Calculate the location of the statement in NODE to replace.  */
-      stmt_info = SLP_TREE_REPRESENTATIVE (node);
-      gimple* old_stmt = STMT_VINFO_STMT (stmt_info);
+      gimple* old_stmt = STMT_VINFO_STMT (m_rep);
       tree lhs_old_stmt = gimple_get_lhs (old_stmt);
       tree type = TREE_TYPE (lhs_old_stmt);
 
@@ -557,14 +561,14 @@ complex_pattern::build (vec_info *vinfo)
 	 the nodes as such we need to manually update them.  Any changes will be
 	 undone if SLP is cancelled.  */
       call_stmt_info
-	= vinfo->add_pattern_stmt (call_stmt, vect_orig_stmt (stmt_info));
+	= vinfo->add_pattern_stmt (call_stmt, vect_orig_stmt (m_rep));
 
       /* Make sure to mark the representative statement pure_slp and
 	 relevant and transfer reduction info. */
       STMT_VINFO_RELEVANT (call_stmt_info) = vect_used_in_scope;
       STMT_SLP_TYPE (call_stmt_info) = pure_slp;
 
-      gimple_set_bb (call_stmt, gimple_bb (stmt_info->stmt));
+      gimple_set_bb (call_stmt, gimple_bb (m_rep->stmt));
       STMT_VINFO_VECTYPE (call_stmt_info) = SLP_TREE_VECTYPE (node);
 
       /* Since we are replacing all the statements in the group with the same
@@ -627,7 +631,7 @@ complex_add_pattern::build (vec_info *vinfo)
   vect_free_slp_tree (this->m_ops[0]);
   vect_free_slp_tree (this->m_ops[1]);
 
-  complex_pattern::build (vinfo);
+  build_common (vinfo);
 }
 
 /* Pattern matcher for trying to match complex addition pattern in SLP tree.
@@ -764,69 +768,76 @@ compatible_complex_nodes_p (slp_compat_nodes_map_t *compat_cache,
       return true;
     }
 
-  auto a_stmt = STMT_VINFO_STMT (SLP_TREE_REPRESENTATIVE (a));
-  auto b_stmt = STMT_VINFO_STMT (SLP_TREE_REPRESENTATIVE (b));
-
-  if (gimple_code (a_stmt) != gimple_code (b_stmt))
+  if (SLP_TREE_PERMUTE_P (a) != SLP_TREE_PERMUTE_P (b))
     return false;
-
-  /* code, children, type, externals, loads, constants  */
-  if (gimple_num_args (a_stmt) != gimple_num_args (b_stmt))
-    return false;
-
-  /* At this point, a and b are known to be the same gimple operations.  */
-  if (is_gimple_call (a_stmt))
-    {
-	if (!compatible_calls_p (dyn_cast <gcall *> (a_stmt),
-				 dyn_cast <gcall *> (b_stmt), false))
-	  return false;
-    }
-  else if (!is_gimple_assign (a_stmt))
-    return false;
+  else if (SLP_TREE_PERMUTE_P (a))
+    ;
   else
     {
-      tree_code acode = gimple_assign_rhs_code (a_stmt);
-      tree_code bcode = gimple_assign_rhs_code (b_stmt);
-      if ((acode == REALPART_EXPR || acode == IMAGPART_EXPR)
-	  && (bcode == REALPART_EXPR || bcode == IMAGPART_EXPR)
-	  && operand_equal_p (TREE_OPERAND (gimple_assign_rhs1 (a_stmt), 0),
-			      TREE_OPERAND (gimple_assign_rhs1 (b_stmt), 0)))
-	return true;
+      auto a_stmt = STMT_VINFO_STMT (SLP_TREE_REPRESENTATIVE (a));
+      auto b_stmt = STMT_VINFO_STMT (SLP_TREE_REPRESENTATIVE (b));
 
-      if (acode != bcode)
+      if (gimple_code (a_stmt) != gimple_code (b_stmt))
 	return false;
-    }
 
-  if (!STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (a))
-      || !STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (b)))
-    {
-      for (unsigned i = 0; i < gimple_num_args (a_stmt); i++)
+      /* code, children, type, externals, loads, constants  */
+      if (gimple_num_args (a_stmt) != gimple_num_args (b_stmt))
+	return false;
+
+      /* At this point, a and b are known to be the same gimple operations.  */
+      if (is_gimple_call (a_stmt))
 	{
-	  tree t1 = gimple_arg (a_stmt, i);
-	  tree t2 = gimple_arg (b_stmt, i);
-	  if (TREE_CODE (t1) != TREE_CODE (t2))
-	    return false;
-
-	  /* If SSA name then we will need to inspect the children
-	     so we can punt here.  */
-	  if (TREE_CODE (t1) == SSA_NAME)
-	    continue;
-
-	  if (!operand_equal_p (t1, t2, 0))
+	  if (!compatible_calls_p (dyn_cast <gcall *> (a_stmt),
+				   dyn_cast <gcall *> (b_stmt), false))
 	    return false;
 	}
-    }
-  else
-    {
-      auto dr1 = STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (a));
-      auto dr2 = STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (b));
-      /* Don't check the last dimension as that's checked by the lineary
-	 checks.  This check is also much stricter than what we need
-	 because it doesn't consider loading from adjacent elements
-	 in the same struct as loading from the same base object.
-	 But for now, I'll play it safe.  */
-      if (!same_data_refs (dr1, dr2, 1))
+      else if (!is_gimple_assign (a_stmt))
 	return false;
+      else
+	{
+	  tree_code acode = gimple_assign_rhs_code (a_stmt);
+	  tree_code bcode = gimple_assign_rhs_code (b_stmt);
+	  if ((acode == REALPART_EXPR || acode == IMAGPART_EXPR)
+	      && (bcode == REALPART_EXPR || bcode == IMAGPART_EXPR)
+	      && operand_equal_p (TREE_OPERAND (gimple_assign_rhs1 (a_stmt), 0),
+				  TREE_OPERAND (gimple_assign_rhs1 (b_stmt), 0)))
+	    return true;
+
+	  if (acode != bcode)
+	    return false;
+	}
+
+      if (!STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (a))
+	  || !STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (b)))
+	{
+	  for (unsigned i = 0; i < gimple_num_args (a_stmt); i++)
+	    {
+	      tree t1 = gimple_arg (a_stmt, i);
+	      tree t2 = gimple_arg (b_stmt, i);
+	      if (TREE_CODE (t1) != TREE_CODE (t2))
+		return false;
+
+	      /* If SSA name then we will need to inspect the children
+		 so we can punt here.  */
+	      if (TREE_CODE (t1) == SSA_NAME)
+		continue;
+
+	      if (!operand_equal_p (t1, t2, 0))
+		return false;
+	    }
+	}
+      else
+	{
+	  auto dr1 = STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (a));
+	  auto dr2 = STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (b));
+	  /* Don't check the last dimension as that's checked by the lineary
+	     checks.  This check is also much stricter than what we need
+	     because it doesn't consider loading from adjacent elements
+	     in the same struct as loading from the same base object.
+	     But for now, I'll play it safe.  */
+	  if (!same_data_refs (dr1, dr2, 1))
+	    return false;
+	}
     }
 
   for (unsigned i = 0; i < SLP_TREE_CHILDREN (a).length (); i++)
@@ -1006,10 +1017,6 @@ vect_build_combine_node (slp_tree even, slp_tree odd, slp_tree rep)
 
   SLP_TREE_LANES (vnode) = SLP_TREE_LANES (rep);
   gcc_assert (perm.length () == SLP_TREE_LANES (vnode));
-  /* Representation is set to that of the current node as the vectorizer
-     can't deal with VEC_PERMs with no representation, as would be the
-     case with invariants.  */
-  SLP_TREE_REPRESENTATIVE (vnode) = SLP_TREE_REPRESENTATIVE (rep);
   SLP_TREE_VECTYPE (vnode) = SLP_TREE_VECTYPE (rep);
   return vnode;
 }
@@ -1241,7 +1248,7 @@ complex_mul_pattern::build (vec_info *vinfo)
   }
 
   /* And then rewrite the node itself.  */
-  complex_pattern::build (vinfo);
+  build_common (vinfo);
 }
 
 /*******************************************************************************
@@ -1498,7 +1505,7 @@ complex_fms_pattern::build (vec_info *vinfo)
   SLP_TREE_CHILDREN (*this->m_node).quick_push (this->m_ops[0]);
 
   /* And then rewrite the node itself.  */
-  complex_pattern::build (vinfo);
+  build_common (vinfo);
 }
 
 /*******************************************************************************

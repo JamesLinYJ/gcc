@@ -38,7 +38,13 @@ def printf (format, *args):
     print(str(format) % args, end=' ')
 
 
-def quietSystem(args, commandLine):
+def safeRemove(filename):
+    # Remove filename if the name is not None and the filename exists.
+    if (filename != None) and os.path.exists(filename):
+        os.remove(filename)
+
+
+def quietSystem(args, commandLine, temporaryFile):
     # Execute commandline and exit if unsuccessful.  It will run
     # gdb on the command line if --gdb is set in args.
     if args.gdb:
@@ -46,6 +52,8 @@ def quietSystem(args, commandLine):
     else:
         result = os.system(commandLine + " 2>&1 /dev/null")
     if result != 0:
+        safeRemove(temporaryFile)
+        safeRemove(args.outputfile)
         printf("failed to execute: %s with an exit code: %d\n",
                commandLine, result)
         sys.exit(result)
@@ -205,7 +213,16 @@ list_of_builtins = [builtin_prototype("csinl", "LONGCOMPLEX", ["z"], ["LONGCOMPL
                     builtin_prototype("ccosf", "SHORTCOMPLEX", ["z"], ["SHORTCOMPLEX"]),
                     builtin_prototype("ctanl", "LONGCOMPLEX", ["z"], ["LONGCOMPLEX"]),
                     builtin_prototype("ctan", "COMPLEX", ["z"], ["COMPLEX"]),
-                    builtin_prototype("ctanf", "SHORTCOMPLEX", ["z"], ["SHORTCOMPLEX"])]
+                    builtin_prototype("ctanf", "SHORTCOMPLEX", ["z"], ["SHORTCOMPLEX"]),
+                    builtin_prototype("casinf", "SHORTCOMPLEX", ["z"], ["SHORTCOMPLEX"]),
+                    builtin_prototype("casin", "COMPLEX", ["z"], ["COMPLEX"]),
+                    builtin_prototype("casinl", "LONGCOMPLEX", ["z"], ["LONGCOMPLEX"]),
+                    builtin_prototype("cacosf", "SHORTCOMPLEX", ["z"], ["SHORTCOMPLEX"]),
+                    builtin_prototype("cacos", "COMPLEX", ["z"], ["COMPLEX"]),
+                    builtin_prototype("cacosl", "LONGCOMPLEX", ["z"], ["LONGCOMPLEX"]),
+                    builtin_prototype("catanf", "SHORTCOMPLEX", ["z"], ["SHORTCOMPLEX"]),
+                    builtin_prototype("catan", "COMPLEX", ["z"], ["COMPLEX"]),
+                    builtin_prototype("catanl", "LONGCOMPLEX", ["z"], ["LONGCOMPLEX"])]
 
 gcc_builtins = {element.builtinName: element for element in list_of_builtins}
 
@@ -241,8 +258,7 @@ def process_def_builtin(args, line, key, dictDefs):
         else:
             unavailable(args, funcname)
 
-
-def output_mod_builtin(args, keyname, line):
+def do_output_mod_builtin(args, keyname, line):
     output(args, "(* " + gcc_builtins[keyname].name + " is available on the target.  *)\n")
     output(args, "PROCEDURE __ATTRIBUTE__ __BUILTIN__ ")
     output(args, "((%s)) %s (%s: %s) : %s ;" % (gcc_builtins[keyname].builtinName,
@@ -257,6 +273,13 @@ BEGIN
 END %s ;
 
 """ % (builtin, gcc_builtins[keyname].name))
+
+
+def output_mod_builtin(args, keyname, line):
+    if keyname in gcc_builtins:
+        do_output_mod_builtin(args, keyname, line)
+    else:
+        unavailable(args, keyname)
 
 
 def process_mod_builtin(args, line, key, dictDefs):
@@ -397,14 +420,14 @@ def determineBuiltins(args, includePath):
     if args.fiso or (not args.fpim):
         dialect = '-fiso'
     compiler = stripBackslash(args.compiler)
-    commandLine = "%s %s %s %s -c -fdump-system-exports -o /dev/null %s > %s" % (
+    commandLine = "%s %s %s %s -S -fdump-system-exports -o /dev/null %s > %s" % (
         compiler, dialect, includePath, minimalCommandLine,
         args.modinputfile, temporaryFile)
-    quietSystem(args, commandLine)
-    commandLine = "%s %s %s %s -c -fdump-builtins %s >> %s" % (
+    quietSystem(args, commandLine, temporaryFile)
+    commandLine = "%s %s %s %s -S -fdump-builtins %s >> %s" % (
         compiler, dialect, includePath, minimalCommandLine,
         args.modinputfile, temporaryFile)
-    quietSystem(args, commandLine)
+    quietSystem(args, commandLine, temporaryFile)
     generateSource(args, temporaryFile)
     os.remove(temporaryFile)
 

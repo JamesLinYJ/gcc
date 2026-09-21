@@ -2357,32 +2357,36 @@ may be silently skipped when generating BTF.
 @atindex @code{callback_only}
 @cindex functions with callbacks
 @item callback_only
-The @code{callback_only} attribute specifies that the annotated function may
-call the specified callback function. The first parameter identifies the index
-of the callback function, the rest of the arguments specify the indices of the
-arguments of the indirect call. All indices start from 1. If the function takes
-the implicit @code{this} pointer, it is referred to by the index 1, with the
-rest of the arguments starting at index 2. The index 0 marks an argument not
-present in the arguments of the annotated function, an argument which is
-modified before calling the callback function. The annotated function must pass
-the specified arguments in the specified order to the callback function, which
-must be callable with the number, order and type of the arguments. The
-specified pointer to the callback may not escape the translation unit of the
-annotated function and it may not be captured. The annotated function is
-required to pass the arguments through, it may not change or dereference them.
-The arguments also may not escape. The attribute may be used multiple times per
-function, though only one @code{callback_only} attribute may be used per
-function parameter.
+The @code{callback_only} attribute specifies that the annotated
+function may call the specified callback function.  The first parameter
+identifies the index of the callback function, the rest of the arguments
+specify the indices of the arguments of the indirect call.  All indices
+start from 1.  If the function takes the implicit @code{this} pointer,
+it is referred to by the index 1, with the rest of the arguments
+starting at index 2.  The index 0 marks an argument not present in the
+arguments of the annotated function, an argument which is modified
+before calling the callback function.  The annotated function must
+pass the specified arguments in the specified order to the callback
+function, which must be callable with the number, order and type of
+the arguments.  The specified pointer to the callback may not escape the
+translation unit of the annotated function and it may not be captured.
+The annotated function is required to pass the arguments through, it
+may not change or dereference them.  The arguments also may not escape.
+The attribute may be used multiple times per function, though only one
+@code{callback_only} attribute may be used per function parameter.
+Neither the dispatching function nor the callback function may be
+variadic.
 
 The attribute exposes the potentially hidden callsite in the annotated
-function, enabling interprocedural optimizations which may not be possible
-without the attribute. It is most useful for annotating functions from
-dynamically linked libraries, as their bodies are not available during
-compilation.
+function, enabling interprocedural optimizations which may not be
+possible without the attribute.  It is most useful for annotating
+functions from dynamically linked libraries, as their bodies are not
+available during compilation.
 
-This attribute is similar to the clang @code{callback} attribute but it is not
-compatible with it. The clang implementation allows identifiers as arguments,
-marks an unknown argument with -1 and the @code{this} pointer with the index 0.
+This attribute is similar to the clang @code{callback} attribute
+but it is not compatible with it.  The clang implementation allows
+identifiers as arguments, marks an unknown argument with -1 and the
+@code{this} pointer with the index 0.
 
 An example usage:
 
@@ -9566,6 +9570,11 @@ Enable/disable the generation of the AMX-MOVRS instructions.
 @itemx no-avx10v2aux
 Enable/disable the generation of the AVX10V2AUX instructions.
 
+@atindex @code{target("acev1")}, x86
+@item acev1
+@itemx no-acev1
+Enable/disable the generation of the ACEV1 instructions.
+
 @atindex @code{target("cld")}, x86
 @item cld
 @itemx no-cld
@@ -10642,7 +10651,7 @@ matching @code{end} will suppress the rest of the file.
   #pragma GCC suppress_coverage begin
   if (cond)
     @{
-      /* Coverage is disbled for all statements in this block.  */
+      /* Coverage is disabled for all statements in this block.  */
       foo ();
     @}
   else
@@ -13624,7 +13633,7 @@ size of the @code{asm} --- or parts of it --- in units of 16-bit words:
 @item nl
 The number of lines in the code template, which is half the default size.
 It suits code templates that only use 1-word instructions with
-no superfuous physical @samp{\n} or logical @samp{$} line breaks.
+no superfluous physical @samp{\n} or logical @samp{$} line breaks.
 
 @item [0-9]+
 The decimal representation of a non-negative integer.
@@ -19487,7 +19496,7 @@ void __builtin_arm_set_fpscr (unsigned int);
 GCC implements the ARMv8-M Security Extensions as described in the ARMv8-M
 Security Extensions: Requirements on Development Tools Engineering
 Specification, which can be found at
-@uref{https://developer.arm.com/documentation/ecm0359818/latest/}.
+@uref{https://support.arm.com/documentation/ecm0359818/latest/}.
 
 As part of the Security Extensions GCC implements two new function attributes:
 @code{cmse_nonsecure_entry} and @code{cmse_nonsecure_call}.

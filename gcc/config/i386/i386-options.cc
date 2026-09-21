@@ -275,7 +275,8 @@ static struct ix86_target_opts isa2_opts[] =
   { "-mmovrs",		OPTION_MASK_ISA2_MOVRS },
   { "-mamx-movrs",	OPTION_MASK_ISA2_AMX_MOVRS },
   { "-mavx512bmm",	OPTION_MASK_ISA2_AVX512BMM },
-  { "-mavx10v2aux",	OPTION_MASK_ISA2_AVX10V2AUX }
+  { "-mavx10v2aux",	OPTION_MASK_ISA2_AVX10V2AUX },
+  { "-macev1",		OPTION_MASK_ISA2_ACEV1 }
 };
 static struct ix86_target_opts isa_opts[] =
 {
@@ -1141,6 +1142,7 @@ ix86_valid_target_attribute_inner_p (tree fndecl, tree args, char *p_strings[],
     IX86_ATTR_ISA ("amx-movrs", OPT_mamx_movrs),
     IX86_ATTR_ISA ("avx512bmm", OPT_mavx512bmm),
     IX86_ATTR_ISA ("avx10v2aux", OPT_mavx10v2aux),
+    IX86_ATTR_ISA ("acev1", OPT_macev1),
 
     /* enum options */
     IX86_ATTR_ENUM ("fpmath=",	OPT_mfpmath_),
@@ -2793,6 +2795,13 @@ ix86_option_override_internal (bool main_args_p,
 	      opts->x_ix86_fpmath = FPMATH_SSE;
 	    }
 	}
+      else if ((opts->x_ix86_fpmath & FPMATH_387)
+	       && !TARGET_80387_P (opts->x_target_flags)
+	       && TARGET_SSE_P (opts->x_ix86_isa_flags))
+	{
+	  warning (0, "387 instruction set disabled, using SSE arithmetics");
+	  opts->x_ix86_fpmath = FPMATH_SSE;
+	}
     }
   /* For all chips supporting SSE2, -mfpmath=sse performs better than
      fpmath=387.  The second is however default at many targets since the
@@ -3809,7 +3818,7 @@ ix86_handle_tm_regparm_attribute (tree *node, tree, tree,
     alt = tree_cons (get_identifier ("fastcall"), NULL, NULL);
   else
     {
-      alt = tree_cons (NULL, build_int_cst (NULL, 2), NULL);
+      alt = tree_cons (NULL, build_int_cst (integer_type_node, 2), NULL);
       alt = tree_cons (get_identifier ("regparm"), alt, NULL);
     }
   decl_attributes (node, alt, flags);

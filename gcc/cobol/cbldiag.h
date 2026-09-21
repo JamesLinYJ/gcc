@@ -177,6 +177,7 @@ enum cbl_diag_id_t : uint64_t {
 
   IbmCallFd,
   IbmCdf,
+  IbmContentExpr,
   IbmEjectE,
   IbmEqualAssignE,
   IbmLengthOf, 
@@ -189,27 +190,32 @@ enum cbl_diag_id_t : uint64_t {
   IbmVolatileW,  // dialect warning for ignored syntax
 
   IsoAssignFile,
+  IsoRedefinesGrow,
   IsoResume,
 
   MfAssignExternal,
   MfBinaryLongLong,
   MfCallGiving,
   MfCallLiteral,
+  MfDisplayScreen, 
   MfCdfDollar, 
   MfComp6,
   MfCompX,
+  MfHexNumeric,
   MfLevel_1_Occurs, 
   MfLevel78,
   MfAnyLength, 
   MfMoveIndex, 
   MfMovePointer, 
   MfRedefinesFirst,
+  MfRedefinesTable,
   MfReturningNum,
   MfSetNumeric,
   MfTrailing,
   MfUsageTypename,
   
   Par78CdfDefinedW,
+  ParDynamicCall,
   ParIconvE, 
   ParInfoI,
   ParLangInfoW,
@@ -248,6 +254,8 @@ static inline bool
 dialect_not_ok( const cbl_loc_t& loc, cbl_diag_id_t id, const char term[] ) {
   return dialect_ok(loc, id, term, false);
 }
+
+bool cbl_diagnostic_ignored( cbl_diag_id_t id );
 
 // Diagnostic format specifiers are documented in gcc/pretty-print.cc
 // an error at a location, called from the parser for semantic errors

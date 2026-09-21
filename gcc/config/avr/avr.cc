@@ -108,15 +108,22 @@
    enum from avr.h (or designated initialized must be used).  */
 const avr_addrspace_t avr_addrspace[ADDR_SPACE_COUNT] =
 {
-  { ADDR_SPACE_RAM,  0, 2, "", 0, nullptr },
-  { ADDR_SPACE_FLASH,  1, 2, "__flash",   0, ".progmem.data" },
-  { ADDR_SPACE_FLASH1, 1, 2, "__flash1",  1, ".progmem1.data" },
-  { ADDR_SPACE_FLASH2, 1, 2, "__flash2",  2, ".progmem2.data" },
-  { ADDR_SPACE_FLASH3, 1, 2, "__flash3",  3, ".progmem3.data" },
-  { ADDR_SPACE_FLASH4, 1, 2, "__flash4",  4, ".progmem4.data" },
-  { ADDR_SPACE_FLASH5, 1, 2, "__flash5",  5, ".progmem5.data" },
-  { ADDR_SPACE_FLASHX, 1, 3, "__flashx",  0, ".progmemx.data" },
-  { ADDR_SPACE_MEMX, 1, 3, "__memx",  0, ".progmemx.data" },
+  { ADDR_SPACE_RAM,  0, 2, "", 0, nullptr, Val_GNU_AVR_VTABLE_RAM },
+  { ADDR_SPACE_FLASH,  1, 2, "__flash",  0, ".progmem.data",
+					    Val_GNU_AVR_VTABLE_FLASH },
+  { ADDR_SPACE_FLASH1, 1, 2, "__flash1", 1, ".progmem1.data",
+					    Val_GNU_AVR_VTABLE_FLASH1 },
+  { ADDR_SPACE_FLASH2, 1, 2, "__flash2", 2, ".progmem2.data",
+					    Val_GNU_AVR_VTABLE_FLASH2 },
+  { ADDR_SPACE_FLASH3, 1, 2, "__flash3", 3, ".progmem3.data",
+					    Val_GNU_AVR_VTABLE_FLASH3 },
+  { ADDR_SPACE_FLASH4, 1, 2, "__flash4", 4, ".progmem4.data",
+					    Val_GNU_AVR_VTABLE_FLASH4 },
+  { ADDR_SPACE_FLASH5, 1, 2, "__flash5", 5, ".progmem5.data",
+					    Val_GNU_AVR_VTABLE_FLASH5 },
+  { ADDR_SPACE_FLASHX, 1, 3, "__flashx", 0, ".progmemx.data",
+					    Val_GNU_AVR_VTABLE_FLASHX },
+  { ADDR_SPACE_MEMX, 1, 3, "__memx", 0, ".progmemx.data", -1 },
 };
 
 
@@ -248,6 +255,17 @@ bool avr_have_dimode = true;
 bool avr_need_clear_bss_p = false;
 bool avr_need_copy_data_p = false;
 bool avr_has_rodata_p = false;
+
+/* Features used by the target code that are affected by the chosen ABI.
+   Output as .gnu_attribute in order to guarantee that only compatible
+   objects files are linked together.
+      Notice that for the latter two cases, there are loop holes like
+   sizeof(double).  Just mapping -mdouble=X to a .gnu_attribute *,X
+   would be too strict since libgcc may reuse a multilib provided it
+   doesn't depend on -m[long-]double.  */
+bool avr_uses_vtable_p = false;
+static bool avr_uses_double_p = false;
+static bool avr_uses_long_double_p = false;
 
 /* Counts how often pass avr-fuse-add has been executed.  It is kept in
    sync with cfun->machine->n_avr_fuse_add_executed and serves as an
@@ -12786,6 +12804,41 @@ avr_file_start (void)
 }
 
 
+/* Scan TYP for the occurence of [long] double, and set `avr_uses_double_p'
+   and `avr_uses_long_double_p' accordingly.  This is used by avr_file_end()
+   and also by the avr_pass_has gimple pass.
+   walk_tree() doesn't quite fit the puropse, so cook our own.  */
+
+void
+avr_find_double (tree typ, hash_set<tree> *pset)
+{
+  if (typ == NULL_TREE
+      || typ == error_mark_node
+      || pset->add (typ))
+    return;
+
+  if (POINTER_TYPE_P (typ))
+    return avr_find_double (TREE_TYPE (typ), pset);
+
+  if (TREE_CODE (typ) == ARRAY_TYPE)
+    return avr_find_double (strip_array_types (typ), pset);
+
+  if (RECORD_OR_UNION_TYPE_P (typ))
+    {
+      for (tree fld = TYPE_FIELDS (typ); fld; fld = DECL_CHAIN (fld))
+	if (TREE_CODE (fld) == FIELD_DECL)
+	  avr_find_double (TREE_TYPE (fld), pset);
+      return;
+    }
+
+  if (VECTOR_FLOAT_TYPE_P (typ) || COMPLEX_FLOAT_TYPE_P (typ))
+    typ = TREE_TYPE (typ);
+
+  avr_uses_double_p |= TYPE_MAIN_VARIANT (typ) == double_type_node;
+  avr_uses_long_double_p |= TYPE_MAIN_VARIANT (typ) == long_double_type_node;
+}
+
+
 /* Implement `TARGET_ASM_FILE_END'.  */
 /* Outputs to the stdio stream FILE some
    appropriate text to go at the end of an assembler file.  */
@@ -12805,6 +12858,39 @@ avr_file_end (void)
 
   if (avr_need_clear_bss_p)
     fputs (".global __do_clear_bss\n", asm_out_file);
+
+#ifdef HAVE_AS_AVR_GNU_ATTRIBUTE
+  /* Output .gnu_attribute to tag object files with aspects of the ABI. */
+
+  hash_set<tree> hset;
+  varpool_node *vnode;
+
+  FOR_EACH_VARIABLE (vnode)
+    {
+      const char *id = IDENTIFIER_POINTER (DECL_NAME (vnode->decl));
+      avr_uses_vtable_p |= startswith (id, "_ZTV"); // vtable
+      avr_uses_vtable_p |= startswith (id, "_ZTT"); // vtable table
+
+      avr_find_double (TREE_TYPE (vnode->decl), &hset);
+    }
+
+  // .gnu_attribute 4: The named address space for C++ virtual tables.
+  if (avr_uses_vtable_p)
+    fprintf (asm_out_file, ".gnu_attribute %d,%d\n",
+	     Tag_GNU_AVR_VTABLE_AS, Val_GNU_AVR_VTABLE_RAM);
+
+  // .gnu_attribute 8: The bitsize of double, or 0 if not used.
+  if (avr_uses_double_p)
+    fprintf (asm_out_file, ".gnu_attribute %d,%d\n",
+	     Tag_GNU_AVR_BITS_DOUBLE,
+	     (int) (CHAR_BIT * int_size_in_bytes (double_type_node)));
+
+  // .gnu_attribute 12: The bitsize of long double, or 0 if not used.
+  if (avr_uses_long_double_p)
+    fprintf (asm_out_file, ".gnu_attribute %d,%d\n",
+	     Tag_GNU_AVR_BITS_LONG_DOUBLE,
+	     (int) (CHAR_BIT * int_size_in_bytes (long_double_type_node)));
+#endif // HAVE_AS_AVR_GNU_ATTRIBUTE
 }
 
 
@@ -15404,18 +15490,7 @@ avr_addr_space_convert (rtx src, tree type_old, tree type_new)
 }
 
 
-/* Implement `TARGET_ADDR_SPACE_SUBSET_P'.  */
-
-static bool
-avr_addr_space_subset_p (addr_space_t /*subset*/, addr_space_t /*superset*/)
-{
-  /* Allow any kind of pointer mess.  */
-
-  return true;
-}
-
-
-/* Helps the next function.  */
+/* Helps the next two functions.  */
 
 static bool
 avr_addr_space_contains (addr_space_t super, addr_space_t sub)
@@ -15424,6 +15499,17 @@ avr_addr_space_contains (addr_space_t super, addr_space_t sub)
 	  || super == ADDR_SPACE_MEMX
 	  || (super == ADDR_SPACE_FLASHX
 	      && sub != ADDR_SPACE_MEMX && ! ADDR_SPACE_GENERIC_P (sub)));
+}
+
+
+/* Implement `TARGET_ADDR_SPACE_SUBSET_P'.  */
+
+static bool
+avr_addr_space_subset_p (addr_space_t subset, addr_space_t superset)
+{
+  // Allow any kind of pointer casts with -mno-strict-addr-space-subsets.
+  return (!avropt_strict_addr_space_subsets
+	  || avr_addr_space_contains (superset, subset));
 }
 
 

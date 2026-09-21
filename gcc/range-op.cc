@@ -2499,6 +2499,7 @@ class operator_div : public cross_product_operator
 {
   using range_operator::update_bitmask;
   using range_operator::op2_range;
+  using range_operator::op1_op2_relation_effect;
 public:
   operator_div (tree_code div_kind) { m_code = div_kind; }
   bool op2_range (irange &r, tree type, const irange &lhs, const irange &,
@@ -2511,6 +2512,11 @@ public:
   virtual bool wi_op_overflows (wide_int &res, tree type,
 				const wide_int &, const wide_int &)
     const final override;
+  bool op1_op2_relation_effect (irange &lhs_range,
+				tree type,
+				const irange &op1_range,
+				const irange &op2_range,
+				relation_kind rel) const final override;
   void update_bitmask (irange &r, const irange &lh, const irange &rh)
     const final override
     { update_known_bitmask (r, m_code, lh, rh); }
@@ -2624,6 +2630,48 @@ operator_div::wi_fold (irange &r, tree type,
   gcc_checking_assert (!r.undefined_p ());
 }
 
+bool
+operator_div::op1_op2_relation_effect (irange &lhs_range,
+				       tree type,
+				       const irange &op1_range,
+				       const irange &op2_range,
+				       relation_kind rel) const
+{
+  if (rel == VREL_VARYING)
+    return false;
+
+  int_range<2> rel_range;
+
+  switch (rel)
+    {
+    /* op1/op2 = 0 if op1 < op2 and both op1 and op2
+       are known positives.  */
+    case VREL_LT:
+      // Exact, and truncate division will produce 0 for this case.
+      // Floor division will be treated similar to truncate div as rounding towards
+      //  to 0 is the same as rounding towards -inf for positive values.
+      if (m_code != EXACT_DIV_EXPR
+	  && m_code != TRUNC_DIV_EXPR
+	  && m_code != FLOOR_DIV_EXPR)
+	return false;
+      if (!op1_range.nonnegative_p ()
+	  || !op2_range.nonnegative_p ())
+	return false;
+      rel_range.set_zero (type);
+      break;
+    case VREL_EQ:
+      {
+	wide_int one = wi::one (TYPE_PRECISION (type));
+	rel_range.set (type, one, one);
+	break;
+      }
+    default:
+      return false;
+    }
+
+  lhs_range.intersect (rel_range);
+  return true;
+}
 
 class operator_exact_divide : public operator_div
 {
@@ -4068,6 +4116,31 @@ operator_bitwise_or::wi_fold (irange &r, tree type,
 }
 
 bool
+operator_bitwise_or::op1_op2_relation_effect (irange &lhs_range,
+					      tree type,
+					      const irange &,
+					      const irange &,
+					      relation_kind rel) const
+{
+  if (rel == VREL_VARYING)
+    return false;
+
+  int_range<2> rel_range;
+
+  switch (rel)
+    {
+    case VREL_NE:
+      rel_range.set_nonzero (type);
+      break;
+    default:
+      return false;
+    }
+
+  lhs_range.intersect (rel_range);
+  return true;
+}
+
+bool
 operator_bitwise_or::op1_range (irange &r, tree type,
 				const irange &lhs,
 				const irange &op2,
@@ -4320,6 +4393,7 @@ class operator_trunc_mod : public range_operator
   using range_operator::op1_range;
   using range_operator::op2_range;
   using range_operator::update_bitmask;
+  using range_operator::op1_op2_relation_effect;
 public:
   virtual void wi_fold (irange &r, tree type,
 		        const wide_int &lh_lb,
@@ -4336,7 +4410,54 @@ public:
 			  relation_trio) const;
   void update_bitmask (irange &r, const irange &lh, const irange &rh) const
     { update_known_bitmask (r, TRUNC_MOD_EXPR, lh, rh); }
+  bool op1_op2_relation_effect (irange &lhs_range,
+				tree type,
+				const irange &op1_range,
+				const irange &op2_range,
+				relation_kind rel) const final override;
+protected:
+  bool same_quotient (wide_int &lb, wide_int &ub, const wide_int &x_lb,
+		      const wide_int &x_ub, const wide_int &y_lb,
+		      const wide_int &y_ub, signop sign) const;
 } op_trunc_mod;
+
+
+bool
+operator_trunc_mod::same_quotient (wide_int &lb, wide_int &ub,
+				  const wide_int &x_lb, const wide_int &x_ub,
+				  const wide_int &y_lb, const wide_int &y_ub,
+				  signop sign) const
+{
+  // Y must not contain zero.
+  if (wi::ge_p (y_ub, 0, sign) && wi::le_p (y_lb, 0, sign))
+    return false;
+
+  // If all endpoints do not have the same quotient, nothing further.
+  wide_int q = wi::div_trunc (x_lb, y_lb, sign);
+  if (q != wi::div_trunc (x_lb, y_ub, sign))
+    return false;
+  if (q != wi::div_trunc (x_ub, y_lb, sign))
+    return false;
+  if (q != wi::div_trunc (x_ub, y_ub, sign))
+    return false;
+
+  // Compute the range extremes.
+  wide_int v1 = x_lb - q * y_lb;
+  wide_int v2 = x_lb - q * y_ub;
+  wide_int v3 = x_ub - q * y_lb;
+  wide_int v4 = x_ub - q * y_ub;
+
+  // And choose the minimum and maximum
+  lb = wi::min (v1, v2, sign);
+  lb = wi::min (lb, v3, sign);
+  lb = wi::min (lb, v4, sign);
+
+  ub = wi::max (v1, v2, sign);
+  ub = wi::max (ub, v3, sign);
+  ub = wi::max (ub, v4, sign);
+
+  return true;
+}
 
 void
 operator_trunc_mod::wi_fold (irange &r, tree type,
@@ -4393,22 +4514,12 @@ operator_trunc_mod::wi_fold (irange &r, tree type,
 
   value_range_with_overflow (r, type, new_lb, new_ub);
 
-  // When all positive and all X/Y combinations produce the same quotient
-  // we can refine the result with    X % Y == X - Q * Y.
-  // Ensure that division by 0 is not an option.
-  if (wi::gt_p (rh_lb, 0, sign) && wi::ge_p (lh_lb, 0, sign))
+  // If all X/Y combinations have the same quotient, refine using
+  // X % Y == X - Q * Y.
+  if (same_quotient (new_lb, new_ub, lh_lb, lh_ub, rh_lb, rh_ub, sign))
     {
-      wide_int q_lb = wi::div_trunc (lh_lb, rh_ub, sign);
-      wide_int q_ub = wi::div_trunc (lh_ub, rh_lb, sign);
-
-      if (q_lb == q_ub)
-	{
-	  new_lb = lh_lb - q_lb * rh_ub;
-	  new_ub = lh_ub - q_lb * rh_lb;
-
-	  int_range<2> refined (type, new_lb, new_ub);
-	  r.intersect (refined);
-	}
+      int_range<2> refined (type, new_lb, new_ub);
+      r.intersect (refined);
     }
 }
 
@@ -4474,6 +4585,31 @@ operator_trunc_mod::op2_range (irange &r, tree type,
       return true;
     }
   return false;
+}
+
+bool
+operator_trunc_mod::op1_op2_relation_effect (irange &lhs_range,
+					     tree type,
+					     const irange &,
+					     const irange &,
+					     relation_kind rel) const
+{
+  if (rel == VREL_VARYING)
+    return false;
+
+  int_range<2> rel_range;
+
+  switch (rel)
+    {
+    case VREL_EQ:
+      rel_range.set_zero (type);
+      break;
+    default:
+      return false;
+    }
+
+  lhs_range.intersect (rel_range);
+  return true;
 }
 
 

@@ -1008,9 +1008,6 @@ perform_member_init (tree member, tree init, hash_set<tree> &uninitialized)
   if (init == error_mark_node)
     return;
 
-  if (check_out_of_consteval_use (init))
-    return;
-
   /* Effective C++ rule 12 requires that all data members be
      initialized.  */
   if (warn_ecpp && init == NULL_TREE && TREE_CODE (type) != ARRAY_TYPE)
@@ -5365,7 +5362,7 @@ build_vec_init (tree base, tree maxindex, tree init,
 	      && !vec_safe_is_empty (*cleanup_flags))
 	    {
 	      auto l = (*cleanup_flags)->last ();
-	      gcc_assert (TREE_PURPOSE (l) == iterator);
+	      gcc_assert (TREE_PURPOSE (l) == rval);
 	      (*cleanup_flags)->pop ();
 	    }
 	  tree const_init = build_constructor (atype, const_vec);

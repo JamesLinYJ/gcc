@@ -131,7 +131,6 @@ _slp_tree::_slp_tree ()
   this->cycle_info.reduc_idx = -1;
   SLP_TREE_REF_COUNT (this) = 1;
   this->failed = NULL;
-  this->max_nunits = 1;
   this->lanes = 0;
   SLP_TREE_TYPE (this) = undef_vec_info_type;
   this->data = NULL;
@@ -346,10 +345,16 @@ vect_free_oprnd_info (vec<slp_oprnd_info> &oprnds_info)
    a "more important" node when optimizing for speed).  */
 
 static sreal
-vect_slp_node_weight (slp_tree node)
+vect_slp_node_weight (vec_info *vinfo, slp_tree node)
 {
-  stmt_vec_info stmt_info = vect_orig_stmt (SLP_TREE_REPRESENTATIVE (node));
-  basic_block bb = gimple_bb (stmt_info->stmt);
+  stmt_vec_info stmt_info = SLP_TREE_REPRESENTATIVE (node);
+  basic_block bb;
+  /* ???  This is imprecise, VEC_PERM nodes do not have a representative
+     but are laid out close to their children.  */
+  if (!stmt_info)
+    bb = vinfo->bbs[0];
+  else
+    bb = gimple_bb (vect_orig_stmt (stmt_info)->stmt);
   return bb->count.to_sreal_scale (ENTRY_BLOCK_PTR_FOR_FN (cfun)->count);
 }
 
@@ -693,7 +698,8 @@ static int
 vect_get_and_check_slp_defs (vec_info *vinfo, tree vectype, unsigned char swap,
 			     bool *skip_args,
 			     vec<stmt_vec_info> stmts, unsigned stmt_num,
-			     vec<slp_oprnd_info> *oprnds_info)
+			     vec<slp_oprnd_info> *oprnds_info,
+			     bool soft_fail)
 {
   stmt_vec_info stmt_info = stmts[stmt_num];
   tree oprnd;
@@ -986,7 +992,8 @@ vect_get_and_check_slp_defs (vec_info *vinfo, tree vectype, unsigned char swap,
 
 	  if (is_a <bb_vec_info> (vinfo)
 	      && !oprnd_info->any_pattern
-	      && number_of_oprnds > 1)
+	      && number_of_oprnds > 1
+	      && !soft_fail)
 	    {
 	      /* Now for commutative ops we should see whether we can
 		 make the other operand matching.  */
@@ -1092,54 +1099,36 @@ compatible_calls_p (gcall *call1, gcall *call2, bool allow_two_operators)
   return true;
 }
 
-/* A subroutine of vect_build_slp_tree for checking VECTYPE, which is the
-   caller's attempt to find the vector type in STMT_INFO with the narrowest
-   element type.  Return true if VECTYPE is nonnull and if it is valid
-   for STMT_INFO.  When returning true, update MAX_NUNITS to reflect the
-   number of units in VECTYPE.  GROUP_SIZE and MAX_NUNITS are as for
-   vect_build_slp_tree.  */
-
-static bool
-vect_record_max_nunits (vec_info *vinfo, stmt_vec_info stmt_info,
-			unsigned int group_size,
-			tree vectype, poly_uint64 *max_nunits)
-{
-  if (!vectype)
-    {
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			 "Build SLP failed: unsupported data-type in %G\n",
-			 stmt_info->stmt);
-      /* Fatal mismatch.  */
-      return false;
-    }
-
-  /* If populating the vector type requires unrolling then fail
-     before adjusting *max_nunits for basic-block vectorization.  */
-  if (is_a <bb_vec_info> (vinfo)
-      && !multiple_p (group_size, TYPE_VECTOR_SUBPARTS (vectype)))
-    {
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			 "Build SLP failed: unrolling required "
-			 "in basic block SLP\n");
-      /* Fatal mismatch.  */
-      return false;
-    }
-
-  /* In case of multiple types we need to detect the smallest type.  */
-  vect_update_max_nunits (max_nunits, vectype);
-  return true;
-}
-
 /* Verify if the scalar stmts STMTS are isomorphic, require data
-   permutation or are of unsupported types of operation.  Return
-   true if they are, otherwise return false and indicate in *MATCHES
-   which stmts are not isomorphic to the first one.  If MATCHES[0]
-   is false then this indicates the comparison could not be
-   carried out or the stmts will never be vectorized by SLP.
+   permutation or are of unsupported types of operation.
+   Return false if at least one (or all in case of BB vectorization)
+   stmt is unvectorizable or the comparison could not be carried out.
+   Return true if they all (or at least one in case of BB vectorization)
+   are and indicate in MATCHES[] which stmts are not isomorphic to the
+   stmt at *START_I.
 
-   Note COND_EXPR is possibly isomorphic to another one after swapping its
+   This function is designed to be invoked repeatedly on the same
+   set of STMTS with increasing *START_I.
+
+   When *START_I is zero and the function returns true MATCHES[] will be
+   initialized with, in case of BB vectorization, unvectorizable stmts
+   marked with -2, stmts isomorphic to *START_I as *START_I and
+   other vectorizable stmts with -1 (not isomorphic to *START_I).
+   *START_I, when initially zero, is updated to the first vectorizable
+   statement, so MATCHES[] can have a prefix with entries valued -2.
+
+   When *START_I is not zero MATCHES[] is expected to be pre-initialized
+   by a former call with *START_I zero and MATCHES[*START_I] should be -1.
+   The function will return true and have the stmts isomorphic to
+   MATCHES[*START_I] marked with *START_I.
+
+   *TWO_OPERATORS indicates whether the group of isomorphic statements
+   uses two related operations like PLUS_EXPR and MINUS_EXPR.  If
+   TWO_OPERATORS is NULL such case is not considered isomorphic.
+
+   SWAP[] indicates whether for a stmt to be isomorphic to its group
+   leader, has to have its operands swapped (1) or its predicate inverted (2).
+   COND_EXPR is possibly isomorphic to another one after swapping its
    operands.  Set SWAP[i] to 1 if stmt I is COND_EXPR and isomorphic to
    the first stmt by swapping the two operands of comparison; set SWAP[i]
    to 2 if stmt I is isormorphic to the first stmt by inverting the code
@@ -1147,14 +1136,11 @@ vect_record_max_nunits (vec_info *vinfo, stmt_vec_info stmt_info,
    to (B1 <= A1 ? X1 : Y1); or be inverted to (A1 < B1) ? Y1 : X1.  */
 
 static bool
-vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
-		       vec<stmt_vec_info> stmts,
-		       poly_uint64 *max_nunits, bool *matches,
-		       bool *two_operators, tree *node_vectype)
+vect_build_slp_tree_3 (vec_info *vinfo, vec<stmt_vec_info> stmts,
+		       match_elt_t *matches, unsigned char *swap,
+		       bool *two_operators, tree vectype, unsigned *start_i)
 {
-  unsigned int group_size = stmts.length ();
-  unsigned int i;
-  stmt_vec_info first_stmt_info = stmts[0];
+  stmt_vec_info first_stmt_info = NULL;
   code_helper first_stmt_code = ERROR_MARK;
   code_helper alt_stmt_code = ERROR_MARK;
   code_helper first_cond_code = ERROR_MARK;
@@ -1165,59 +1151,32 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
   bool first_stmt_ldst_p = false, first_stmt_ldst_masklen_p = false;
   bool first_stmt_phi_p = false;
   int first_reduc_idx = -1;
-  bool maybe_soft_fail = false;
-  tree soft_fail_nunits_vectype = NULL_TREE;
 
-  tree vectype, nunits_vectype;
-  if (!vect_get_vector_types_for_stmt (vinfo, first_stmt_info, &vectype,
-				       &nunits_vectype, group_size))
-    {
-      /* Fatal mismatch.  */
-      matches[0] = false;
-      return false;
-    }
-  if (is_a <bb_vec_info> (vinfo)
-      && known_le (TYPE_VECTOR_SUBPARTS (vectype), 1U))
-    {
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			 "Build SLP failed: not using single lane "
-			 "vector type %T\n", vectype);
-      matches[0] = false;
-      return false;
-    }
-  /* Record nunits required but continue analysis, producing matches[]
-     as if nunits was not an issue.  This allows splitting of groups
-     to happen.  */
-  if (nunits_vectype
-      && !vect_record_max_nunits (vinfo, first_stmt_info, group_size,
-				  nunits_vectype, max_nunits))
-    {
-      gcc_assert (is_a <bb_vec_info> (vinfo));
-      maybe_soft_fail = true;
-      soft_fail_nunits_vectype = nunits_vectype;
-    }
-
-  gcc_assert (vectype || !gimple_get_lhs (first_stmt_info->stmt));
-  *node_vectype = vectype;
-
-  basic_block common_bb = gimple_bb (first_stmt_info->stmt);
+  basic_block common_bb = NULL;
   gimple *trapping_stmt = NULL;
+  int first_match = -1;
 
-  /* For every stmt in NODE find its def stmt/s.  */
-  stmt_vec_info stmt_info;
-  FOR_EACH_VEC_ELT (stmts, i, stmt_info)
+  for (unsigned i = *start_i; i < stmts.length (); ++i)
     {
+      stmt_vec_info stmt_info = stmts[i];
       bool ldst_p = false;
       bool ldst_masklen_p = false;
       bool phi_p = false;
       code_helper rhs_code = ERROR_MARK;
 
-      swap[i] = 0;
-      matches[i] = false;
+      if (*start_i == 0)
+	{
+	  swap[i] = 0;
+	  matches[i] = -1;
+	}
+      else if (matches[i] != -1)
+	continue;
+
       if (!stmt_info)
 	{
-	  matches[i] = true;
+	  /* ???  We shouldn't run into this.  */
+	  gcc_assert (first_match != -1);
+	  matches[i] = first_match;
 	  continue;
 	}
 
@@ -1235,14 +1194,11 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 			     "Build SLP failed: unvectorizable statement %G",
 			     stmt);
-	  /* ???  For BB vectorization we want to commutate operands in a way
-	     to shuffle all unvectorizable defs into one operand and have
-	     the other still vectorized.  The following doesn't reliably
-	     work for this though but it's the easiest we can do here.  */
-	  if (is_a <bb_vec_info> (vinfo) && i != 0)
-	    continue;
-	  /* Fatal mismatch.  */
-	  matches[0] = false;
+	  if (is_a <bb_vec_info> (vinfo))
+	    {
+	      matches[i] = -2;
+	      continue;
+	    }
           return false;
         }
 
@@ -1254,10 +1210,11 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 			     "Build SLP failed: not GIMPLE_ASSIGN nor "
 			     "GIMPLE_CALL %G", stmt);
-	  if (is_a <bb_vec_info> (vinfo) && i != 0)
-	    continue;
-	  /* Fatal mismatch.  */
-	  matches[0] = false;
+	  if (is_a <bb_vec_info> (vinfo))
+	    {
+	      matches[i] = -2;
+	      continue;
+	    }
 	  return false;
 	}
 
@@ -1301,10 +1258,11 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 				 "Build SLP failed: unsupported call type %G",
 				 (gimple *) call_stmt);
-	      if (is_a <bb_vec_info> (vinfo) && i != 0)
-		continue;
-	      /* Fatal mismatch.  */
-	      matches[0] = false;
+	      if (is_a <bb_vec_info> (vinfo))
+		{
+		  matches[i] = -2;
+		  continue;
+		}
 	      return false;
 	    }
 	}
@@ -1319,9 +1277,85 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	  ldst_p = STMT_VINFO_DATA_REF (stmt_info) != nullptr;
 	}
 
-      /* Check the operation.  */
-      if (i == 0)
+      if (!ldst_p
+	  && !phi_p
+	  && rhs_code.is_tree_code ()
+	  && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_binary
+	  && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_unary
+	  && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_expression
+	  && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_comparison
+	  && rhs_code != VIEW_CONVERT_EXPR
+	  && rhs_code != CALL_EXPR
+	  && rhs_code != BIT_FIELD_REF
+	  && rhs_code != SSA_NAME)
 	{
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "Build SLP failed: operation unsupported %G",
+			     stmt);
+	  if (is_a <bb_vec_info> (vinfo))
+	    {
+	      matches[i] = -2;
+	      continue;
+	    }
+	  return false;
+	}
+
+      /* Non-grouped store or load.  */
+      if (ldst_p
+	  && !STMT_VINFO_GROUPED_ACCESS (stmt_info)
+	  && DR_IS_READ (STMT_VINFO_DATA_REF (stmt_info))
+	  && rhs_code != CFN_GATHER_LOAD
+	  && rhs_code != CFN_MASK_GATHER_LOAD
+	  && rhs_code != CFN_MASK_LEN_GATHER_LOAD
+	  && rhs_code != CFN_SCATTER_STORE
+	  && rhs_code != CFN_MASK_SCATTER_STORE
+	  && rhs_code != CFN_MASK_LEN_SCATTER_STORE
+	  && !STMT_VINFO_GATHER_SCATTER_P (stmt_info)
+	  /* Not grouped loads are handled as externals for BB
+	     vectorization.  Treat them as not vectorizable.  */
+	  && is_a <bb_vec_info> (vinfo))
+	{
+	  /* Not grouped load.  */
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "Build SLP failed: not grouped load %G", stmt);
+	  matches[i] = -2;
+	  continue;
+	}
+
+      if (!ldst_p && rhs_code == BIT_FIELD_REF)
+	{
+	  tree vec = TREE_OPERAND (gimple_assign_rhs1 (stmt), 0);
+	  if (!is_a <bb_vec_info> (vinfo)
+	      || TREE_CODE (vec) != SSA_NAME
+	      /* When the element types are not compatible we pun the
+		 source to the target vectype which requires equal size.  */
+	      || ((!VECTOR_TYPE_P (TREE_TYPE (vec))
+		   || !types_compatible_p (TREE_TYPE (vectype),
+					   TREE_TYPE (TREE_TYPE (vec))))
+		  && !operand_equal_p (TYPE_SIZE (vectype),
+				       TYPE_SIZE (TREE_TYPE (vec)))))
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				 "Build SLP failed: "
+				 "BIT_FIELD_REF not supported\n");
+	      if (is_a <bb_vec_info> (vinfo))
+		{
+		  matches[i] = -2;
+		  continue;
+		}
+	      return false;
+	    }
+	}
+
+      /* Check the operation.  */
+      if (first_match == -1)
+	{
+	  first_match = i;
+	  first_stmt_info = stmt_info;
+	  common_bb = gimple_bb (stmt_info->stmt);
 	  first_lhs = lhs;
 	  first_stmt_code = rhs_code;
 	  first_stmt_ldst_p = ldst_p;
@@ -1350,29 +1384,6 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
               need_same_oprnds = true;
               first_op1 = gimple_assign_rhs2 (stmt);
             }
-	  else if (!ldst_p
-		   && rhs_code == BIT_FIELD_REF)
-	    {
-	      tree vec = TREE_OPERAND (gimple_assign_rhs1 (stmt), 0);
-	      if (!is_a <bb_vec_info> (vinfo)
-		  || TREE_CODE (vec) != SSA_NAME
-		  /* When the element types are not compatible we pun the
-		     source to the target vectype which requires equal size.  */
-		  || ((!VECTOR_TYPE_P (TREE_TYPE (vec))
-		       || !types_compatible_p (TREE_TYPE (vectype),
-					       TREE_TYPE (TREE_TYPE (vec))))
-		      && !operand_equal_p (TYPE_SIZE (vectype),
-					   TYPE_SIZE (TREE_TYPE (vec)))))
-		{
-		  if (dump_enabled_p ())
-		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				     "Build SLP failed: "
-				     "BIT_FIELD_REF not supported\n");
-		  /* Fatal mismatch.  */
-		  matches[0] = false;
-		  return false;
-		}
-	    }
 	  else if (rhs_code == CFN_DIV_POW2)
 	    {
 	      need_same_oprnds = true;
@@ -1412,6 +1423,7 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	      continue;
 	    }
 	  if (!ldst_p
+	      && two_operators
 	      && first_stmt_code != rhs_code
 	      && alt_stmt_code == ERROR_MARK)
 	    alt_stmt_code = rhs_code;
@@ -1529,6 +1541,22 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	      /* Mismatch.  */
 	      continue;
 	    }
+
+	  /* We need to ensure all stmts are in the same BB when one stmt could
+	     trap.  */
+	  if (trapping_stmt || gimple_could_trap_p (stmt))
+	    {
+	      gcc_assert (!trapping_stmt || common_bb);
+	      if (gimple_bb (stmt) != common_bb)
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "Build SLP failed: not all stmts in same "
+				     "BB but possibly trapping operation in %G",
+				     trapping_stmt ? trapping_stmt : stmt);
+		  continue;
+		}
+	    }
 	}
 
       /* Grouped store or load.  */
@@ -1576,54 +1604,29 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	      && rhs_code != CFN_SCATTER_STORE
 	      && rhs_code != CFN_MASK_SCATTER_STORE
 	      && rhs_code != CFN_MASK_LEN_SCATTER_STORE
-	      && !STMT_VINFO_GATHER_SCATTER_P (stmt_info)
-	      /* Not grouped loads are handled as externals for BB
-		 vectorization.  For loop vectorization we can handle
-		 splats the same we handle single element interleaving.
-		 Likewise we can handle a collection of invariant refs.  */
-	      && (is_a <bb_vec_info> (vinfo)
-		  || (stmt_info != first_stmt_info
-		  && !(integer_zerop (DR_STEP (STMT_VINFO_DATA_REF (stmt_info)))
-		      && integer_zerop (DR_STEP (STMT_VINFO_DATA_REF
-							 (first_stmt_info)))))))
+	      && !STMT_VINFO_GATHER_SCATTER_P (stmt_info))
 	    {
-	      /* Not grouped load.  */
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "Build SLP failed: not grouped load %G", stmt);
-
-	      if (i != 0)
-		continue;
-	      /* Fatal mismatch.  */
-	      matches[0] = false;
-	      return false;
+	      gcc_assert (!is_a <bb_vec_info> (vinfo));
+	      /* For loop vectorization we can handle splats the same we
+		 handle single element interleaving.  Likewise we can handle
+		 a collection of invariant refs.  */
+	      if (stmt_info != first_stmt_info
+		  && !(integer_zerop (DR_STEP (STMT_VINFO_DATA_REF (stmt_info)))
+		       && integer_zerop (DR_STEP (STMT_VINFO_DATA_REF
+							(first_stmt_info)))))
+		{
+		  /* Not grouped load.  */
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "Build SLP failed: not grouped load %G",
+				     stmt);
+		  continue;
+		}
 	    }
 	}
       /* Not memory operation.  */
       else
 	{
-	  if (!phi_p
-	      && rhs_code.is_tree_code ()
-	      && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_binary
-	      && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_unary
-	      && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_expression
-	      && TREE_CODE_CLASS (tree_code (rhs_code)) != tcc_comparison
-	      && rhs_code != VIEW_CONVERT_EXPR
-	      && rhs_code != CALL_EXPR
-	      && rhs_code != BIT_FIELD_REF
-	      && rhs_code != SSA_NAME)
-	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "Build SLP failed: operation unsupported %G",
-				 stmt);
-	      if (is_a <bb_vec_info> (vinfo) && i != 0)
-		continue;
-	      /* Fatal mismatch.  */
-	      matches[0] = false;
-	      return false;
-	    }
-
 	  if (rhs_code == COND_EXPR)
 	    {
 	      tree cond_expr = gimple_assign_rhs1 (stmt);
@@ -1631,7 +1634,7 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 	      enum tree_code swap_code = ERROR_MARK;
 	      enum tree_code invert_code = ERROR_MARK;
 
-	      if (i == 0)
+	      if (i == (unsigned)first_match)
 		first_cond_code = TREE_CODE (cond_expr);
 	      else if (TREE_CODE_CLASS (cond_code) == tcc_comparison)
 		{
@@ -1659,7 +1662,7 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 		}
 	    }
 
-	  if (i != 0
+	  if (i != (unsigned) first_match
 	      && first_stmt_code != rhs_code
 	      && first_stmt_code.is_tree_code ()
 	      && rhs_code.is_tree_code ()
@@ -1668,7 +1671,7 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
 		  == (tree_code)rhs_code))
 	    swap[i] = 1;
 
-	  if (i != 0
+	  if (i != (unsigned) first_match
 	      && first_reduc_idx != STMT_VINFO_REDUC_IDX (stmt_info)
 	      && first_reduc_idx != -1
 	      && STMT_VINFO_REDUC_IDX (stmt_info) != -1
@@ -1683,52 +1686,122 @@ vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
       if (!trapping_stmt && gimple_could_trap_p (stmt))
 	trapping_stmt = stmt;
       if (common_bb != gimple_bb (stmt))
-	common_bb = NULL;
+	{
+	  common_bb = NULL;
+	  gcc_assert (!trapping_stmt);
+	}
 
-      matches[i] = true;
+      matches[i] = first_match;
     }
 
-  if (trapping_stmt && common_bb == NULL)
+  /* Record if we allowed two distinct operations for the SLP node.  */
+  if (((first_stmt_code == PLUS_EXPR
+	|| first_stmt_code == MINUS_EXPR)
+       && (alt_stmt_code == PLUS_EXPR
+	   || alt_stmt_code == MINUS_EXPR))
+      || ((first_stmt_code == CFN_FMA
+	   || first_stmt_code == CFN_FMS)
+	  && (alt_stmt_code == CFN_FMA
+	      || alt_stmt_code == CFN_FMS)))
+    *two_operators = true;
+
+  if (first_match == -1)
+    {
+      /* If there was no useful stmt, fail.  Can only happen during
+	 the first sweep.  */
+      gcc_assert (*start_i == 0);
+      *start_i = stmts.length () - 1;
+      return false;
+    }
+
+  *start_i = first_match;
+  return true;
+}
+
+/* Verify if the scalar stmts STMTS are isomorphic, require data
+   permutation or are of unsupported types of operation.  Return
+   true if they are, otherwise return false and indicate in *MATCHES
+   the groups of isomorphic stmts.  See vect_build_slp_tree_3 for
+   details.  *TWO_OPERATORS is for the first isomorphic group,
+   knowledge whether following isomorphic groups have one or two operators
+   is not retained.  */
+
+static bool
+vect_build_slp_tree_1 (vec_info *vinfo, unsigned char *swap,
+		       vec<stmt_vec_info> stmts, match_elt_t *matches,
+		       bool *two_operators, tree *node_vectype)
+{
+  stmt_vec_info first_stmt_info = stmts[0];
+  unsigned int group_size = stmts.length ();
+  tree vectype;
+  if (!vect_get_vector_types_for_stmt (vinfo, first_stmt_info, &vectype,
+				       group_size))
+    {
+      /* Fatal mismatch.  */
+      matches[0] = -1;
+      return false;
+    }
+  if (is_a <bb_vec_info> (vinfo)
+      && known_le (TYPE_VECTOR_SUBPARTS (vectype), 1U))
     {
       if (dump_enabled_p ())
 	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			 "Build SLP failed: not all stmts in same BB but "
-			 "possibly trapping operation in %G", trapping_stmt);
-      /* Fatal mismatch.  */
-      matches[0] = false;
+			 "Build SLP failed: not using single lane "
+			 "vector type %T\n", vectype);
+      matches[0] = -1;
       return false;
     }
-
-  for (i = 0; i < group_size; ++i)
-    if (!matches[i])
-      return false;
-
-  /* If we allowed a two-operation SLP node verify the target can cope
-     with the permute we are going to use.  */
-  if (alt_stmt_code != ERROR_MARK
-      && (!alt_stmt_code.is_tree_code ()
-	  || (TREE_CODE_CLASS (tree_code (alt_stmt_code)) != tcc_reference
-	      && TREE_CODE_CLASS (tree_code (alt_stmt_code)) != tcc_comparison)))
+  /* Check nunits required but continue analysis, producing matches[]
+     as if nunits was not an issue.  This allows splitting of groups
+     to happen.  */
+  unsigned HOST_WIDE_INT const_nunits = 0;
+  if (vectype
+      && is_a <bb_vec_info> (vinfo)
+      && !multiple_p (group_size, TYPE_VECTOR_SUBPARTS (vectype)))
     {
-      *two_operators = true;
-    }
-
-  if (maybe_soft_fail)
-    {
-      unsigned HOST_WIDE_INT const_nunits;
-      if (!TYPE_VECTOR_SUBPARTS
-	    (soft_fail_nunits_vectype).is_constant (&const_nunits)
+      if (!TYPE_VECTOR_SUBPARTS (vectype).is_constant (&const_nunits)
 	  || const_nunits > group_size)
-	matches[0] = false;
-      else
 	{
-	  /* With constant vector elements simulate a mismatch at the
-	     point we need to split.  */
-	  unsigned tail = group_size & (const_nunits - 1);
-	  memset (&matches[group_size - tail], 0, sizeof (bool) * tail);
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "Build SLP failed: unrolling required "
+			     "in basic block SLP\n");
+	  /* Fatal mismatch.  */
+	  matches[0] = -1;
+	  return false;
 	}
+    }
+
+  gcc_assert (vectype || !gimple_get_lhs (first_stmt_info->stmt));
+  *node_vectype = vectype;
+
+  unsigned start_i = 0;
+  if (!vect_build_slp_tree_3 (vinfo, stmts, matches, swap, two_operators,
+			      vectype, &start_i))
+    {
+      /* Fatal mismatch.  */
+      matches[0] = -1;
       return false;
     }
+  gcc_assert (matches[start_i] == (int)start_i);
+  /* Discover further isomorphic groups.  */
+  for (start_i = start_i + 1; start_i < group_size; ++start_i)
+    if (matches[start_i] == -1)
+      {
+	unsigned prev_start_i = start_i;
+	bool tem_two_operators;
+	bool res = vect_build_slp_tree_3 (vinfo, stmts, matches, swap,
+					  &tem_two_operators,
+					  vectype, &start_i);
+	gcc_assert (res && matches[start_i] == (int)prev_start_i);
+      }
+
+  bool res = true;
+  for (unsigned i = 0; i < group_size; ++i)
+    if (matches[i] != 0)
+      res = false;
+  if (!res)
+    return false;
 
   return true;
 }
@@ -1895,15 +1968,14 @@ static unsigned least_upthread_swappable_op_distance = -1U;
 static slp_tree
 vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 		       vec<stmt_vec_info> stmts,
-		       poly_uint64 *max_nunits,
-		       bool *matches, unsigned *limit, unsigned *tree_size,
+		       match_elt_t *matches, unsigned *limit,
+		       unsigned *tree_size,
 		       scalar_stmts_to_slp_tree_map_t *bst_map);
 
 static slp_tree
 vect_build_slp_tree (vec_info *vinfo,
 		     vec<stmt_vec_info> stmts,
-		     poly_uint64 *max_nunits,
-		     bool *matches, unsigned *limit, unsigned *tree_size,
+		     match_elt_t *matches, unsigned *limit, unsigned *tree_size,
 		     scalar_stmts_to_slp_tree_map_t *bst_map)
 {
   unsigned int group_size = stmts.length ();
@@ -1916,11 +1988,10 @@ vect_build_slp_tree (vec_info *vinfo,
       if (!(*leader)->failed)
 	{
 	  SLP_TREE_REF_COUNT (*leader)++;
-	  vect_update_max_nunits (max_nunits, (*leader)->max_nunits);
 	  stmts.release ();
 	  return *leader;
 	}
-      memcpy (matches, (*leader)->failed, sizeof (bool) * group_size);
+      memcpy (matches, (*leader)->failed, sizeof (match_elt_t) * group_size);
       return NULL;
     }
 
@@ -1933,7 +2004,7 @@ vect_build_slp_tree (vec_info *vinfo,
 	  if (dump_enabled_p ())
 	    dump_printf_loc (MSG_NOTE, vect_location,
 			     "SLP discovery limit exceeded\n");
-	  memset (matches, 0, sizeof (bool) * group_size);
+	  memset (matches, -1, sizeof (match_elt_t) * group_size);
 	  return NULL;
 	}
       --*limit;
@@ -1950,9 +2021,7 @@ vect_build_slp_tree (vec_info *vinfo,
     dump_printf_loc (MSG_NOTE, vect_location,
 		     "starting SLP discovery for node %p\n", (void *) res);
 
-  poly_uint64 this_max_nunits = 1;
   slp_tree res_ = vect_build_slp_tree_2 (vinfo, res, stmts,
-					&this_max_nunits,
 					matches, limit, tree_size, bst_map);
   if (!res_)
     {
@@ -1963,16 +2032,16 @@ vect_build_slp_tree (vec_info *vinfo,
 	 as backedge destinations.  */
       SLP_TREE_SCALAR_STMTS (res) = vNULL;
       SLP_TREE_DEF_TYPE (res) = vect_uninitialized_def;
-      res->failed = XNEWVEC (bool, group_size);
+      res->failed = XNEWVEC (match_elt_t, group_size);
       if (flag_checking)
 	{
 	  unsigned i;
 	  for (i = 0; i < group_size; ++i)
-	    if (!matches[i])
+	    if (matches[i] != 0)
 	      break;
 	  gcc_assert (i < group_size);
 	}
-      memcpy (res->failed, matches, sizeof (bool) * group_size);
+      memcpy (res->failed, matches, sizeof (match_elt_t) * group_size);
     }
   else
     {
@@ -1981,10 +2050,12 @@ vect_build_slp_tree (vec_info *vinfo,
 			 "SLP discovery for node %p succeeded\n",
 			 (void *) res);
       gcc_assert (res_ == res);
-      res->max_nunits = this_max_nunits;
-      vect_update_max_nunits (max_nunits, this_max_nunits);
       /* Keep a reference for the bst_map use.  */
       SLP_TREE_REF_COUNT (res)++;
+      /* For BB vectorization nodes that need splitting should be failed.  */
+      gcc_assert (!is_a <bb_vec_info> (vinfo)
+		  || multiple_p (group_size,
+				 TYPE_VECTOR_SUBPARTS (res->vectype)));
     }
   return res_;
 }
@@ -2023,11 +2094,29 @@ vect_slp_build_two_operator_nodes (slp_tree perm, tree vectype,
   SLP_TREE_CODE (perm) = VEC_PERM_EXPR;
   SLP_TREE_VECTYPE (perm) = vectype;
   SLP_TREE_LANES (perm) = group_size;
-  /* ???  We should set this NULL but that's not expected.  */
-  SLP_TREE_REPRESENTATIVE (perm) = oper1;
+  SLP_TREE_REPRESENTATIVE (perm) = NULL;
   SLP_TREE_LANE_PERMUTATION (perm) = lperm;
   SLP_TREE_CHILDREN (perm).quick_push (child1);
   SLP_TREE_CHILDREN (perm).quick_push (child2);
+}
+
+/* For isomorphic matches[], indicate a splitting point according to
+   CONST_NUNITS.  */
+
+static void
+force_split_matches (match_elt_t *matches, unsigned group_size,
+		     unsigned const_nunits)
+{
+  if (dump_enabled_p ())
+    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+		     "Build SLP failed: unrolling required "
+		     "in basic block SLP\n");
+
+  /* With constant vector elements simulate a mismatch at the
+     point we need to split.  But indicate the tail is isomorphic.  */
+  unsigned tail = group_size & (const_nunits - 1);
+  for (unsigned i = group_size - tail; i < group_size; ++i)
+    matches[i] = (int)(group_size - tail);
 }
 
 /* Recursively build an SLP tree starting from NODE.
@@ -2040,15 +2129,14 @@ vect_slp_build_two_operator_nodes (slp_tree perm, tree vectype,
 static slp_tree
 vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 		       vec<stmt_vec_info> stmts,
-		       poly_uint64 *max_nunits,
-		       bool *matches, unsigned *limit, unsigned *tree_size,
+		       match_elt_t *matches, unsigned *limit,
+		       unsigned *tree_size,
 		       scalar_stmts_to_slp_tree_map_t *bst_map)
 {
   unsigned int group_size = stmts.length ();
   unsigned nops, i, this_tree_size = 0;
-  poly_uint64 this_max_nunits = *max_nunits;
 
-  matches[0] = false;
+  matches[0] = -1;
 
   stmt_vec_info stmt_info = stmts[0];
   if (!is_a<gcall *> (stmt_info->stmt)
@@ -2070,9 +2158,14 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 	tree scalar_type = TREE_TYPE (PHI_RESULT (stmt));
 	tree vectype = get_vectype_for_scalar_type (vinfo, scalar_type,
 						    group_size);
-	if (!vect_record_max_nunits (vinfo, stmt_info, group_size, vectype,
-				     max_nunits))
-	  return NULL;
+	if (!vectype)
+	  {
+	    if (dump_enabled_p ())
+	      dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			       "Build SLP failed: unsupported data-type in %G\n",
+			       stmt_info->stmt);
+	    return NULL;
+	  }
 
 	vect_def_type def_type = STMT_VINFO_DEF_TYPE (stmt_info);
 	if (def_type == vect_induction_def)
@@ -2123,20 +2216,28 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
   bool two_operators = false;
   unsigned char *swap = XALLOCAVEC (unsigned char, group_size);
   tree vectype = NULL_TREE;
-  if (!vect_build_slp_tree_1 (vinfo, swap, stmts,
-			      &this_max_nunits, matches, &two_operators,
+  if (!vect_build_slp_tree_1 (vinfo, swap, stmts, matches, &two_operators,
 			      &vectype))
     return NULL;
+
+  bool soft_fail
+    = (is_a <bb_vec_info> (vinfo)
+       && !multiple_p (group_size, TYPE_VECTOR_SUBPARTS (vectype)));
 
   /* If the SLP node is a load, terminate the recursion unless masked.  */
   if (STMT_VINFO_DATA_REF (stmt_info)
       && DR_IS_READ (STMT_VINFO_DATA_REF (stmt_info)))
     {
+      if (soft_fail)
+	{
+	  force_split_matches (matches, group_size,
+			       TYPE_VECTOR_SUBPARTS (vectype).to_constant ());
+	  return NULL;
+	}
       if (STMT_VINFO_GATHER_SCATTER_P (stmt_info))
 	gcc_assert (DR_IS_READ (STMT_VINFO_DATA_REF (stmt_info)));
       else
 	{
-	  *max_nunits = this_max_nunits;
 	  (*tree_size)++;
 	  node = vect_create_new_slp_node (node, stmts, 0);
 	  SLP_TREE_VECTYPE (node) = vectype;
@@ -2193,7 +2294,7 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 		  || STMT_VINFO_STRIDED_P (stmt_info))
 		{
 		  load_permutation.release ();
-		  matches[0] = false;
+		  matches[0] = -1;
 		  return NULL;
 		}
 
@@ -2218,10 +2319,10 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 			  stmts2[i++] = NULL;
 		      stmts2[i++] = si;
 		    }
-		  bool *matches2 = XALLOCAVEC (bool, dr_group_size);
+		  match_elt_t *matches2
+		    = XALLOCAVEC (match_elt_t, dr_group_size);
 		  slp_tree unperm_load
-		    = vect_build_slp_tree (vinfo, stmts2,
-					   &this_max_nunits, matches2, limit,
+		    = vect_build_slp_tree (vinfo, stmts2, matches2, limit,
 					   &this_tree_size, bst_map);
 		  /* When we are able to do the full masked load emit that
 		     followed by 'node' being the desired final permutation.  */
@@ -2237,12 +2338,13 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 		      SLP_TREE_CODE (node) = VEC_PERM_EXPR;
 		      SLP_TREE_CHILDREN (node).safe_push (unperm_load);
 		      SLP_TREE_LANE_PERMUTATION (node) = lperm;
+		      SLP_TREE_REPRESENTATIVE (node) = NULL;
 		      load_permutation.release ();
 		      return node;
 		    }
 		  stmts2.release ();
 		  load_permutation.release ();
-		  matches[0] = false;
+		  matches[0] = -1;
 		  return NULL;
 		}
 	      load_permutation.release ();
@@ -2262,6 +2364,12 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 	   && !gimple_vuse (stmt_info->stmt)
 	   && gimple_assign_rhs_code (stmt_info->stmt) == BIT_FIELD_REF)
     {
+      if (soft_fail)
+	{
+	  force_split_matches (matches, group_size,
+			       TYPE_VECTOR_SUBPARTS (vectype).to_constant ());
+	  return NULL;
+	}
       /* vect_build_slp_tree_2 determined all BIT_FIELD_REFs reference
 	 the same SSA name vector of a compatible type to vectype.  */
       vec<std::pair<unsigned, unsigned> > lperm = vNULL;
@@ -2278,7 +2386,7 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 				       bit_field_size (bfref), &lane))
 	    {
 	      lperm.release ();
-	      matches[0] = false;
+	      matches[0] = -1;
 	      return NULL;
 	    }
 	  lperm.safe_push (std::make_pair (0, (unsigned)lane));
@@ -2314,6 +2422,7 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
       SLP_TREE_LANE_PERMUTATION (node) = lperm;
       SLP_TREE_VECTYPE (node) = vectype;
       SLP_TREE_CHILDREN (node).quick_push (vnode);
+      SLP_TREE_REPRESENTATIVE (node) = NULL;
       return node;
     }
   /* When discovery reaches an associatable operation see whether we can
@@ -2389,9 +2498,9 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 	    {
 	      /* ???  Here we could slip in magic to compensate with
 		 neutral operands.  */
-	      matches[lane] = false;
+	      matches[lane] = -1;
 	      if (lane != group_size - 1)
-		matches[0] = false;
+		matches[0] = -1;
 	      break;
 	    }
 	  chains.quick_push (chain.copy ());
@@ -2452,9 +2561,9 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 		    dump_printf_loc (MSG_NOTE, vect_location,
 				     "giving up on chain due to mismatched "
 				     "def types\n");
-		  matches[lane] = false;
+		  matches[lane] = -1;
 		  if (lane != group_size - 1)
-		    matches[0] = false;
+		    matches[0] = -1;
 		  goto out;
 		}
 	      dts[n] = dt;
@@ -2469,7 +2578,7 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 			  || !can_duplicate_and_interleave_p (vinfo, group_size,
 							      type)))
 		    {
-		      matches[0] = false;
+		      matches[0] = -1;
 		      goto out;
 		    }
 		}
@@ -2524,13 +2633,13 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 			else
 			  op_stmts.quick_push (NULL);
 		      child = vect_build_slp_tree (vinfo, op_stmts,
-						   &this_max_nunits,
 						   matches, limit,
 						   &this_tree_size, bst_map);
 		      /* ???  We're likely getting too many fatal mismatches
 			 here so maybe we want to ignore them (but then we
 			 have no idea which lanes fatally mismatched).  */
-		      if (child || !matches[0])
+		      /* ???  Revisit this with matches[] improvements.  */
+		      if (child || matches[0] != 0)
 			break;
 		      /* Swap another lane we have not yet matched up into
 			 lanes that did not match.  If we run out of
@@ -2538,7 +2647,7 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 			 search.  */
 		      bool term = false;
 		      for (lane = 1; lane < group_size; ++lane)
-			if (!matches[lane])
+			if (matches[lane] != 0)
 			  {
 			    if (n + perms[lane] + 1 == chain_len)
 			      {
@@ -2565,9 +2674,9 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 					 "failed to match up op %d\n", n);
 		      op_stmts.release ();
 		      if (lane != group_size - 1)
-			matches[0] = false;
+			matches[0] = -1;
 		      else
-			matches[lane] = false;
+			matches[lane] = -1;
 		      goto out;
 		    }
 		  if (dump_enabled_p ())
@@ -2680,7 +2789,6 @@ vect_build_slp_tree_2 (vec_info *vinfo, slp_tree node,
 	      children[i] = child;
 	    }
 	  *tree_size += this_tree_size + 1;
-	  *max_nunits = this_max_nunits;
 	  while (!chains.is_empty ())
 	    chains.pop ().release ();
 	  return node;
@@ -2709,19 +2817,30 @@ out:
     {
       int res = vect_get_and_check_slp_defs (vinfo, vectype,
 					     swap[i], skip_args,
-					     stmts, i, &oprnds_info);
+					     stmts, i, &oprnds_info,
+					     soft_fail);
       if (res != 0)
-	matches[(res == -1) ? 0 : i] = false;
-      if (!matches[0])
+	/* ???  This puts -1 back into matches[] and the cache.  */
+	matches[(res == -1) ? 0 : i] = -1;
+      if (matches[0] == -1)
 	break;
     }
   for (i = 0; i < group_size; ++i)
-    if (!matches[i])
+    if (matches[i] != 0)
       {
 	vect_free_oprnd_info (oprnds_info);
 	return NULL;
       }
   swap = NULL;
+
+  /* Perform delayed soft-failing only here so we can factor in mismatches
+     determined by vect_get_and_check_slp_defs.  */
+  if (soft_fail)
+    {
+      force_split_matches (matches, group_size,
+			   TYPE_VECTOR_SUBPARTS (vectype).to_constant ());
+      return NULL;
+    }
 
   bool has_two_operators_perm = false;
   auto_vec<unsigned> two_op_perm_indices[2];
@@ -2908,7 +3027,7 @@ out:
 						      oprnd_info->ops.length (),
 						      TREE_TYPE (op0)))
 		{
-		  matches[j] = false;
+		  matches[j] = -1;
 		  if (dump_enabled_p ())
 		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 				     "Build SLP failed: invalid type of def "
@@ -2963,7 +3082,6 @@ out:
 	  def_stmts2.create (1);
 	  def_stmts2.quick_push (oprnd_info->def_stmts[0]);
 	  child = vect_build_slp_tree (vinfo, def_stmts2,
-				       &this_max_nunits,
 				       matches, limit,
 				       &this_tree_size, bst_map);
 	  if (child)
@@ -2981,7 +3099,6 @@ out:
 		    .quick_push (std::make_pair (0u, 0u));
 		}
 	      SLP_TREE_CHILDREN (pnode).quick_push (child);
-	      pnode->max_nunits = child->max_nunits;
 	      children.safe_push (pnode);
 	      oprnd_info->def_stmts = vNULL;
 	      continue;
@@ -3036,7 +3153,6 @@ out:
       else if (least_upthread_swappable_op_distance != -1U)
 	least_upthread_swappable_op_distance++;
       child = vect_build_slp_tree (vinfo, oprnd_info->def_stmts,
-				   &this_max_nunits,
 				   matches, limit,
 				   &this_tree_size, bst_map);
       least_upthread_swappable_op_distance = old_swap_distance;
@@ -3051,7 +3167,7 @@ out:
 	 and one can be commuted try that for the scalar stmts
 	 that failed the match.  */
       if (/* A first scalar stmt mismatch signals a fatal mismatch.  */
-	  matches[0]
+	  matches[0] == 0
 	  && can_swap)
 	{
 	  /* See whether we can swap the matching or the non-matching
@@ -3061,7 +3177,7 @@ out:
 	    {
 	      for (j = 0; j < group_size; ++j)
 		{
-		  if (matches[j] != !swap_not_matching)
+		  if ((matches[j] == 0) != !swap_not_matching)
 		    continue;
 		  /* Verify if we can swap operands of this stmt.  */
 		  if (!stmt_can_swap[j])
@@ -3080,7 +3196,7 @@ out:
 	    dump_printf_loc (MSG_NOTE, vect_location,
 			     "Re-trying with swapped operands of stmts ");
 	  for (j = 0; j < group_size; ++j)
-	    if (matches[j] == !swap_not_matching)
+	    if ((matches[j] == 0) == !swap_not_matching)
 	      {
 		std::swap (oprnds_info[0]->def_stmts[j],
 			   oprnds_info[1]->def_stmts[j]);
@@ -3096,9 +3212,8 @@ out:
 	  if (oprnds_info[0]->any_pattern || oprnds_info[1]->any_pattern)
 	    oprnds_info[0]->any_pattern = oprnds_info[1]->any_pattern = true;
 	  /* And try again with scratch 'matches' ... */
-	  bool *tem = XALLOCAVEC (bool, group_size);
+	  match_elt_t *tem = XALLOCAVEC (match_elt_t, group_size);
 	  if ((child = vect_build_slp_tree (vinfo, oprnd_info->def_stmts,
-					    &this_max_nunits,
 					    tem, limit,
 					    &this_tree_size, bst_map)) != NULL)
 	    {
@@ -3125,8 +3240,10 @@ fail:
 	     discovery may still be fixed by retrying with swapped operands.  */
 	  && (least_upthread_swappable_op_distance != 1
 	      /* A first scalar stmt mismatch signals a fatal mismatch
-		 that the parent commutative retry cannot recover.  */
-	      || !matches[0])
+		 that the parent commutative retry cannot recover.
+		 ???  Possibly revisit this with the matches[] improvements
+		 as we can have matches[0] == -2 here.  */
+	      || matches[0] != 0)
 	  && !is_pattern_stmt_p (stmt_info)
 	  && !oprnd_info->any_pattern)
 	{
@@ -3136,7 +3253,7 @@ fail:
 	  /* ???  We might want to split here and combine the results to support
 	     multiple vector sizes better.  */
 	  for (j = 0; j < group_size; ++j)
-	    if (!matches[j])
+	    if (matches[j] != 0)
 	      break;
 	  if (!known_ge (j, TYPE_VECTOR_SUBPARTS (vectype))
 	      && vect_slp_can_convert_to_external (oprnd_info->def_stmts))
@@ -3196,7 +3313,7 @@ fail:
 	      && is_a <gphi *> (stmt_info->stmt)))
 	{
 	  /* Roll back.  */
-	  matches[0] = false;
+	  matches[0] = -1;
 	  FOR_EACH_VEC_ELT (children, j, child)
 	    if (child)
 	      vect_free_slp_tree (child);
@@ -3210,7 +3327,6 @@ fail:
     }
 
   *tree_size += this_tree_size + 1;
-  *max_nunits = this_max_nunits;
 
   if (two_operators)
     {
@@ -3232,6 +3348,7 @@ fail:
 	      SLP_TREE_VECTYPE (pnode) = vectype;
 	      SLP_TREE_CHILDREN (pnode).quick_push (child);
 	      SLP_TREE_CHILDREN (pnode).quick_push (child);
+	      SLP_TREE_REPRESENTATIVE (pnode) = NULL;
 	      lane_permutation_t& perm = SLP_TREE_LANE_PERMUTATION (pnode);
 	      children.safe_push (pnode);
 
@@ -3261,6 +3378,7 @@ fail:
       SLP_TREE_CODE (node) = VEC_PERM_EXPR;
       SLP_TREE_CHILDREN (node).quick_push (one);
       SLP_TREE_CHILDREN (node).quick_push (two);
+      SLP_TREE_REPRESENTATIVE (node) = NULL;
       enum tree_code code0 = ERROR_MARK;
       enum tree_code ocode = ERROR_MARK;
       if (gassign *stmt = dyn_cast <gassign *> (stmts[0]->stmt))
@@ -3357,15 +3475,13 @@ vect_print_slp_tree (dump_flags_t dump_kind, dump_location_t loc,
   dump_metadata_t metadata (dump_kind, loc.get_impl_location ());
   dump_user_location_t user_loc = loc.get_user_location ();
   dump_printf_loc (metadata, user_loc,
-		   "node%s %p (max_nunits=" HOST_WIDE_INT_PRINT_UNSIGNED
-		   ", refcnt=%u)",
+		   "node%s %p (refcnt=%u)",
 		   SLP_TREE_DEF_TYPE (node) == vect_external_def
 		   ? " (external)"
 		   : (SLP_TREE_DEF_TYPE (node) == vect_constant_def
 		      ? " (constant)"
 		      : ""), (void *) node,
-		   estimated_poly_value (node->max_nunits),
-					 SLP_TREE_REF_COUNT (node));
+		   SLP_TREE_REF_COUNT (node));
   if (SLP_TREE_VECTYPE (node))
     dump_printf (metadata, " %T", SLP_TREE_VECTYPE (node));
   dump_printf (metadata, "%s",
@@ -3373,7 +3489,10 @@ vect_print_slp_tree (dump_flags_t dump_kind, dump_location_t loc,
   if (node->cycle_info.id != -1 || node->cycle_info.reduc_idx != -1)
     dump_printf (metadata, " cycle %d, link %d", node->cycle_info.id,
 		 node->cycle_info.reduc_idx);
-  dump_printf (metadata, "\n");
+  if (node->si)
+    dump_printf (metadata, " @%G", node->si);
+  else
+    dump_printf (metadata, "\n");
   if (SLP_TREE_DEF_TYPE (node) == vect_internal_def)
     {
       if (SLP_TREE_PERMUTE_P (node))
@@ -3819,10 +3938,9 @@ optimize_load_redistribution_1 (scalar_stmts_to_slp_tree_map_t *bst_map,
 			 "converting stmts on permute node %p\n",
 			 (void *) root);
 
-      bool *matches = XALLOCAVEC (bool, group_size);
-      poly_uint64 max_nunits = 1;
+      match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
       unsigned tree_size = 0, limit = 1;
-      node = vect_build_slp_tree (vinfo, stmts, &max_nunits,
+      node = vect_build_slp_tree (vinfo, stmts,
 				  matches, &limit, &tree_size, bst_map);
       if (!node)
 	stmts.release ();
@@ -4004,15 +4122,13 @@ vect_analyze_slp_instance (vec_info *vinfo,
 
 static slp_tree
 vect_build_slp_store_interleaving (vec<slp_tree> &rhs_nodes,
-				   vec<stmt_vec_info> &scalar_stmts,
-				   poly_uint64 max_nunits)
+				   vec<stmt_vec_info> &scalar_stmts)
 {
   unsigned int group_size = scalar_stmts.length ();
   slp_tree node = vect_create_new_slp_node (scalar_stmts,
 					    SLP_TREE_CHILDREN
 					      (rhs_nodes[0]).length ());
   SLP_TREE_VECTYPE (node) = SLP_TREE_VECTYPE (rhs_nodes[0]);
-  node->max_nunits = max_nunits;
   for (unsigned l = 0;
        l < SLP_TREE_CHILDREN (rhs_nodes[0]).length (); ++l)
     {
@@ -4022,11 +4138,8 @@ vect_build_slp_store_interleaving (vec<slp_tree> &rhs_nodes,
       SLP_TREE_CHILDREN (node).quick_push (perm);
       SLP_TREE_LANE_PERMUTATION (perm).create (group_size);
       SLP_TREE_VECTYPE (perm) = SLP_TREE_VECTYPE (node);
-      perm->max_nunits = max_nunits;
       SLP_TREE_LANES (perm) = group_size;
-      /* ???  We should set this NULL but that's not expected.  */
-      SLP_TREE_REPRESENTATIVE (perm)
-	= SLP_TREE_REPRESENTATIVE (SLP_TREE_CHILDREN (rhs_nodes[0])[l]);
+      SLP_TREE_REPRESENTATIVE (perm) = NULL;
       for (unsigned j = 0; j < rhs_nodes.length (); ++j)
 	{
 	  SLP_TREE_CHILDREN (perm)
@@ -4078,7 +4191,6 @@ vect_build_slp_store_interleaving (vec<slp_tree> &rhs_nodes,
 	      SLP_TREE_LANES (permab) = n;
 	      SLP_TREE_LANE_PERMUTATION (permab).create (n);
 	      SLP_TREE_VECTYPE (permab) = SLP_TREE_VECTYPE (perm);
-	      permab->max_nunits = max_nunits;
 	      /* ???  Should be NULL but that's not expected.  */
 	      SLP_TREE_REPRESENTATIVE (permab) = SLP_TREE_REPRESENTATIVE (perm);
 	      SLP_TREE_CHILDREN (permab).quick_push (a);
@@ -4149,7 +4261,6 @@ vect_build_slp_store_interleaving (vec<slp_tree> &rhs_nodes,
 	  SLP_TREE_LANES (permab) = n;
 	  SLP_TREE_LANE_PERMUTATION (permab).create (n);
 	  SLP_TREE_VECTYPE (permab) = SLP_TREE_VECTYPE (perm);
-	  permab->max_nunits = max_nunits;
 	  /* ???  Should be NULL but that's not expected.  */
 	  SLP_TREE_REPRESENTATIVE (permab) = SLP_TREE_REPRESENTATIVE (perm);
 	  SLP_TREE_CHILDREN (permab).quick_push (a);
@@ -4240,91 +4351,58 @@ vect_build_slp_instance (vec_info *vinfo,
 
   /* Build the tree for the SLP instance.  */
   unsigned int group_size = scalar_stmts.length ();
-  bool *matches = XALLOCAVEC (bool, group_size);
-  poly_uint64 max_nunits = 1;
+  match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
   unsigned tree_size = 0;
 
   slp_tree node = NULL;
   if (group_size > 1 && force_single_lane)
     {
-      matches[0] = true;
-      matches[1] = false;
+      matches[0] = 0;
+      matches[1] = -1;
     }
   else
-    node = vect_build_slp_tree (vinfo, scalar_stmts,
-				&max_nunits, matches, limit,
+    node = vect_build_slp_tree (vinfo, scalar_stmts, matches, limit,
 				&tree_size, bst_map);
   if (node != NULL)
     {
-      /* Calculate the unrolling factor based on the smallest type.  */
-      poly_uint64 unrolling_factor
-	= calculate_unrolling_factor (max_nunits, group_size);
+      /* Create a new SLP instance.  */
+      slp_instance new_instance = XNEW (class _slp_instance);
+      SLP_INSTANCE_TREE (new_instance) = node;
+      SLP_INSTANCE_LOADS (new_instance) = vNULL;
+      SLP_INSTANCE_ROOT_STMTS (new_instance) = root_stmt_infos;
+      SLP_INSTANCE_REMAIN_DEFS (new_instance) = remain;
+      SLP_INSTANCE_KIND (new_instance) = kind;
+      new_instance->reduc_phis = NULL;
+      new_instance->cost_vec = vNULL;
+      new_instance->subgraph_entries = vNULL;
 
-      if (maybe_ne (unrolling_factor, 1U)
-	  && is_a <bb_vec_info> (vinfo))
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "SLP size %u vs. limit %u.\n",
+			 tree_size, max_tree_size);
+
+      vinfo->slp_instances.safe_push (new_instance);
+
+      /* ???  We've replaced the old SLP_INSTANCE_GROUP_SIZE with
+	 the number of SLP lanes of the root in a few places.
+	 Verify that assumption holds.  */
+      gcc_assert (SLP_TREE_LANES (SLP_INSTANCE_TREE (new_instance))
+		  == group_size);
+
+      if (dump_enabled_p ())
 	{
-	  unsigned HOST_WIDE_INT const_max_nunits;
-	  if (!max_nunits.is_constant (&const_max_nunits)
-	      || const_max_nunits > group_size)
-	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "Build SLP failed: store group "
-				 "size not a multiple of the vector size "
-				 "in basic block SLP\n");
-	      vect_free_slp_tree (node);
-	      return false;
-	    }
-	  /* Fatal mismatch.  */
-	  if (dump_enabled_p ())
+	  if (kind == slp_inst_kind_reduc_group)
 	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "SLP discovery succeeded but node needs "
-			     "splitting\n");
-	  memset (matches, true, group_size);
-	  matches[group_size / const_max_nunits * const_max_nunits] = false;
-	  vect_free_slp_tree (node);
+			     "SLP discovery of size %d reduction group "
+			     "succeeded\n", group_size);
+	  dump_printf_loc (MSG_NOTE, vect_location,
+			   "Final SLP tree for instance %p:\n",
+			   (void *) new_instance);
+	  vect_print_slp_graph (MSG_NOTE, vect_location,
+				SLP_INSTANCE_TREE (new_instance));
 	}
-      else
-	{
-	  /* Create a new SLP instance.  */
-	  slp_instance new_instance = XNEW (class _slp_instance);
-	  SLP_INSTANCE_TREE (new_instance) = node;
-	  SLP_INSTANCE_LOADS (new_instance) = vNULL;
-	  SLP_INSTANCE_ROOT_STMTS (new_instance) = root_stmt_infos;
-	  SLP_INSTANCE_REMAIN_DEFS (new_instance) = remain;
-	  SLP_INSTANCE_KIND (new_instance) = kind;
-	  new_instance->reduc_phis = NULL;
-	  new_instance->cost_vec = vNULL;
-	  new_instance->subgraph_entries = vNULL;
 
-	  if (dump_enabled_p ())
-	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "SLP size %u vs. limit %u.\n",
-			     tree_size, max_tree_size);
-
-	  vinfo->slp_instances.safe_push (new_instance);
-
-	  /* ???  We've replaced the old SLP_INSTANCE_GROUP_SIZE with
-	     the number of SLP lanes of the root in a few places.
-	     Verify that assumption holds.  */
-	  gcc_assert (SLP_TREE_LANES (SLP_INSTANCE_TREE (new_instance))
-		       == group_size);
-
-	  if (dump_enabled_p ())
-	    {
-	      if (kind == slp_inst_kind_reduc_group)
-		dump_printf_loc (MSG_NOTE, vect_location,
-				 "SLP discovery of size %d reduction group "
-				 "succeeded\n", group_size);
-	      dump_printf_loc (MSG_NOTE, vect_location,
-			       "Final SLP tree for instance %p:\n",
-			       (void *) new_instance);
-	      vect_print_slp_graph (MSG_NOTE, vect_location,
-				    SLP_INSTANCE_TREE (new_instance));
-	    }
-
-	  return true;
-	}
+      return true;
     }
   /* Failed to SLP.  */
 
@@ -4338,46 +4416,35 @@ vect_build_slp_instance (vec_info *vinfo,
      Iff there is any mismatches in the toplevel stmts those will prevail,
      otherwise we get the non-power-of-two tail of the lanes failed.
      For BB reductions we mainly want to catch the first case so we pick
-     a more useful subset of lanes to reduce.  */
-  if (kind == slp_inst_kind_bb_reduc && matches[0])
+     a more useful subset of lanes to reduce.  Pick the largest matching
+     subset of that covers half of the group or more.  */
+  if (kind == slp_inst_kind_bb_reduc && matches[0] != -1)
     {
-      unsigned n_matching = 0;
+      unsigned *n_matching = XALLOCAVEC (unsigned, group_size);
+      memset (n_matching, 0, sizeof (unsigned) * group_size);
       for (unsigned i = 0; i < group_size; ++i)
-	if (matches[i])
-	  n_matching++;
-      vec<stmt_vec_info> scalar_stmts2 = vNULL;
-      /* Try matched parts and put the rest to remain.  */
-      if (n_matching >= 2 && n_matching >= group_size / 2)
+	if (matches[i] != -2 && matches[i] != -1)
+	  n_matching[matches[i].v]++;
+      unsigned largest_i = 0;
+      for (unsigned i = 1; i < group_size; ++i)
+	if (n_matching[i] > n_matching[largest_i])
+	  largest_i = i;
+      /* Pick the largest matching part and put the rest to remain.  */
+      if (n_matching[largest_i] >= 2
+	  && n_matching[largest_i] >= group_size / 2)
 	{
 	  /* As we know the matches[] stmts match up, recursing for
 	     non-power-of-two sizes will just force-fail the tail
 	     for us at hopefully optimal vector size and succesfully
 	     finish discovery.  */
-	  scalar_stmts2.create (n_matching);
+	  vec<stmt_vec_info> scalar_stmts2;
+	  scalar_stmts2.create (n_matching[largest_i]);
 	  for (unsigned i = 0; i < group_size; ++i)
-	    if (matches[i])
+	    if (matches[i] == (int)largest_i)
 	      scalar_stmts2.quick_push (scalar_stmts[i]);
 	    else
 	      remain.safe_push
 		(gimple_get_lhs (vect_orig_stmt (scalar_stmts[i])->stmt));
-	}
-      /* Try the non-matching part.  */
-      else if (group_size - n_matching >= 2)
-	{
-	  /* We do not know whether the !matches[] part matches, so avoid
-	     cutting to a multiple of the vector size too early.  We should
-	     make progress by means of remain only growing and most of the
-	     time prefering the matching[] part.  */
-	  scalar_stmts2.create (scalar_stmts.length () - n_matching);
-	  for (unsigned i = 0; i < group_size; ++i)
-	    if (!matches[i])
-	      scalar_stmts2.quick_push (scalar_stmts[i]);
-	    else
-	      remain.safe_push
-		(gimple_get_lhs (vect_orig_stmt (scalar_stmts[i])->stmt));
-	}
-      if (scalar_stmts2.exists ())
-	{
 	  if (dump_enabled_p ())
 	    dump_printf_loc (MSG_NOTE, vect_location, "Splitting %d "
 			     "non-matching lanes to scalar remains\n",
@@ -4449,9 +4516,6 @@ vect_analyze_slp_reduc_chain (loop_vec_info vinfo,
   if (fail)
     return false;
 
-  /* Remember a stmt with the actual reduction operation.  */
-  stmt_vec_info reduc_scalar_stmt = scalar_stmts[0];
-
   /* When the SSA def chain through reduc-idx does not form a natural
      reduction chain try to linearize an associative operation manually.  */
   if (scalar_stmts.length () == 1
@@ -4459,9 +4523,11 @@ vect_analyze_slp_reduc_chain (loop_vec_info vinfo,
       && associative_tree_code ((tree_code)code)
       /* We may not associate if a fold-left reduction is required.  */
       && !needs_fold_left_reduction_p (TREE_TYPE (gimple_get_lhs
-						    (reduc_scalar_stmt->stmt)),
+						    (scalar_stmts[0]->stmt)),
 				       code))
     {
+      /* Remember a stmt with the actual reduction operation.  */
+      stmt_vec_info reduc_scalar_stmt = scalar_stmts[0];
       auto_vec<chain_op_t> chain;
       auto_vec<std::pair<tree_code, gimple *> > worklist;
       gimple *op_stmt = NULL, *other_op_stmt = NULL;
@@ -4568,11 +4634,9 @@ vect_analyze_slp_reduc_chain (loop_vec_info vinfo,
 	}
 
       unsigned int group_size = scalar_stmts.length ();
-      bool *matches = XALLOCAVEC (bool, group_size);
-      poly_uint64 max_nunits = 1;
+      match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
       unsigned tree_size = 0;
-      slp_tree node = vect_build_slp_tree (vinfo, scalar_stmts,
-					   &max_nunits, matches, limit,
+      slp_tree node = vect_build_slp_tree (vinfo, scalar_stmts, matches, limit,
 					   &tree_size, bst_map);
       if (!node)
 	{
@@ -4711,16 +4775,14 @@ vect_analyze_slp_reduc_chain (loop_vec_info vinfo,
 
   /* Build the tree for the SLP instance.  */
   unsigned int group_size = scalar_stmts.length ();
-  bool *matches = XALLOCAVEC (bool, group_size);
-  poly_uint64 max_nunits = 1;
+  match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
   unsigned tree_size = 0;
 
   /* ???  We need this only for SLP discovery.  */
   for (unsigned i = 0; i < scalar_stmts.length (); ++i)
     REDUC_GROUP_FIRST_ELEMENT (scalar_stmts[i]) = scalar_stmts[0];
 
-  slp_tree node = vect_build_slp_tree (vinfo, scalar_stmts,
-				       &max_nunits, matches, limit,
+  slp_tree node = vect_build_slp_tree (vinfo, scalar_stmts, matches, limit,
 				       &tree_size, bst_map);
 
   for (unsigned i = 0; i < scalar_stmts.length (); ++i)
@@ -4859,12 +4921,10 @@ vect_analyze_slp_reduction (loop_vec_info vinfo,
 
   /* Build the tree for the SLP instance.  */
   unsigned int group_size = scalar_stmts.length ();
-  bool *matches = XALLOCAVEC (bool, group_size);
-  poly_uint64 max_nunits = 1;
+  match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
   unsigned tree_size = 0;
 
-  slp_tree node = vect_build_slp_tree (vinfo, scalar_stmts,
-				       &max_nunits, matches, limit,
+  slp_tree node = vect_build_slp_tree (vinfo, scalar_stmts, matches, limit,
 				       &tree_size, bst_map);
   if (node != NULL)
     {
@@ -4923,7 +4983,7 @@ vect_analyze_slp_reduction_group (loop_vec_info loop_vinfo,
 				  vec<stmt_vec_info> scalar_stmts,
 				  scalar_stmts_to_slp_tree_map_t *bst_map,
 				  unsigned max_tree_size, unsigned *limit,
-				  bool *matches)
+				  match_elt_t *matches)
 {
   /* Try to form a reduction group.  Size-1 groups are not suitable
      for SLP reduction and should fall back to single-lane reduction.  */
@@ -4931,11 +4991,9 @@ vect_analyze_slp_reduction_group (loop_vec_info loop_vinfo,
   if (group_size <= 1)
     return false;
   if (!matches)
-    matches = XALLOCAVEC (bool, group_size);
-  poly_uint64 max_nunits = 1;
+    matches = XALLOCAVEC (match_elt_t, group_size);
   unsigned tree_size = 0;
-  slp_tree node = vect_build_slp_tree (loop_vinfo, scalar_stmts,
-				       &max_nunits, matches, limit,
+  slp_tree node = vect_build_slp_tree (loop_vinfo, scalar_stmts, matches, limit,
 				       &tree_size, bst_map);
   if (!node)
     return false;
@@ -5029,7 +5087,7 @@ vect_analyze_slp_reductions (loop_vec_info loop_vinfo,
     {
       /* Try to form a reduction group.  */
       unsigned int group_size = scalar_stmts.length ();
-      bool *matches = XALLOCAVEC (bool, group_size);
+      match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
       if (vect_analyze_slp_reduction_group (loop_vinfo, scalar_stmts, bst_map,
 					    max_tree_size, limit, matches))
 	return true;
@@ -5039,13 +5097,14 @@ vect_analyze_slp_reductions (loop_vec_info loop_vinfo,
 	 that on failure (to limit compile-time costs), but recurse
 	 for the initial non-matching parts.  Everything not covered
 	 by a sub-group gets single-reduction treatment.  */
+      /* ???  Improve this with the matches[] improvements.  */
       vec<stmt_vec_info> cands = vNULL;
-      while (matches[0])
+      while (matches[0] == 0)
 	{
 	  cands.truncate (0);
 	  cands.reserve (group_size, true);
 	  for (unsigned i = 0; i < group_size; ++i)
-	    if (matches[i])
+	    if (matches[i] == 0)
 	      cands.quick_push (scalar_stmts[i]);
 
 	  /* Try to form a reduction group.  */
@@ -5071,7 +5130,7 @@ vect_analyze_slp_reductions (loop_vec_info loop_vinfo,
 	     possibly repeating the above with updated matches[].  */
 	  unsigned j = 0;
 	  for (unsigned i = 0; i < group_size; ++i)
-	    if (!matches[i])
+	    if (matches[i] != 0)
 	      {
 		scalar_stmts[j] = scalar_stmts[i];
 		++j;
@@ -5149,99 +5208,66 @@ vect_analyze_slp_instance (vec_info *vinfo,
 
   /* Build the tree for the SLP instance.  */
   unsigned int group_size = scalar_stmts.length ();
-  bool *matches = XALLOCAVEC (bool, group_size);
-  poly_uint64 max_nunits = 1;
+  match_elt_t *matches = XALLOCAVEC (match_elt_t, group_size);
   unsigned tree_size = 0;
   unsigned i;
 
   slp_tree node = NULL;
   if (group_size > 1 && force_single_lane)
     {
-      matches[0] = true;
-      matches[1] = false;
+      matches[0] = 0;
+      matches[1] = -1;
     }
   else
-    node = vect_build_slp_tree (vinfo, scalar_stmts,
-				&max_nunits, matches, limit,
+    node = vect_build_slp_tree (vinfo, scalar_stmts, matches, limit,
 				&tree_size, bst_map);
   if (node != NULL)
     {
-      /* Calculate the unrolling factor based on the smallest type.  */
-      poly_uint64 unrolling_factor
-	= calculate_unrolling_factor (max_nunits, group_size);
+      /* Create a new SLP instance.  */
+      slp_instance new_instance = XNEW (class _slp_instance);
+      SLP_INSTANCE_TREE (new_instance) = node;
+      SLP_INSTANCE_LOADS (new_instance) = vNULL;
+      SLP_INSTANCE_ROOT_STMTS (new_instance) = root_stmt_infos;
+      SLP_INSTANCE_REMAIN_DEFS (new_instance) = remain;
+      SLP_INSTANCE_KIND (new_instance) = kind;
+      new_instance->reduc_phis = NULL;
+      new_instance->cost_vec = vNULL;
+      new_instance->subgraph_entries = vNULL;
 
-      if (maybe_ne (unrolling_factor, 1U)
-	  && is_a <bb_vec_info> (vinfo))
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "SLP size %u vs. limit %u.\n",
+			 tree_size, max_tree_size);
+
+      vinfo->slp_instances.safe_push (new_instance);
+
+      /* ???  We've replaced the old SLP_INSTANCE_GROUP_SIZE with
+	 the number of SLP lanes of the root in a few places.
+	 Verify that assumption holds.  */
+      gcc_assert (SLP_TREE_LANES (SLP_INSTANCE_TREE (new_instance))
+		  == group_size);
+
+      if (dump_enabled_p ())
 	{
-	  unsigned HOST_WIDE_INT const_max_nunits;
-	  if (!max_nunits.is_constant (&const_max_nunits)
-	      || const_max_nunits > group_size)
-	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "Build SLP failed: store group "
-				 "size not a multiple of the vector size "
-				 "in basic block SLP\n");
-	      vect_free_slp_tree (node);
-	      return false;
-	    }
-	  /* Fatal mismatch.  */
-	  if (dump_enabled_p ())
-	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "SLP discovery succeeded but node needs "
-			     "splitting\n");
-	  memset (matches, true, group_size);
-	  matches[group_size / const_max_nunits * const_max_nunits] = false;
-	  vect_free_slp_tree (node);
+	  dump_printf_loc (MSG_NOTE, vect_location,
+			   "Final SLP tree for instance %p:\n",
+			   (void *) new_instance);
+	  vect_print_slp_graph (MSG_NOTE, vect_location,
+				SLP_INSTANCE_TREE (new_instance));
 	}
-      else
-	{
-	  /* Create a new SLP instance.  */
-	  slp_instance new_instance = XNEW (class _slp_instance);
-	  SLP_INSTANCE_TREE (new_instance) = node;
-	  SLP_INSTANCE_LOADS (new_instance) = vNULL;
-	  SLP_INSTANCE_ROOT_STMTS (new_instance) = root_stmt_infos;
-	  SLP_INSTANCE_REMAIN_DEFS (new_instance) = remain;
-	  SLP_INSTANCE_KIND (new_instance) = kind;
-	  new_instance->reduc_phis = NULL;
-	  new_instance->cost_vec = vNULL;
-	  new_instance->subgraph_entries = vNULL;
-
-	  if (dump_enabled_p ())
-	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "SLP size %u vs. limit %u.\n",
-			     tree_size, max_tree_size);
-
-	  vinfo->slp_instances.safe_push (new_instance);
-
-	  /* ???  We've replaced the old SLP_INSTANCE_GROUP_SIZE with
-	     the number of SLP lanes of the root in a few places.
-	     Verify that assumption holds.  */
-	  gcc_assert (SLP_TREE_LANES (SLP_INSTANCE_TREE (new_instance))
-		      == group_size);
-
-	  if (dump_enabled_p ())
-	    {
-	      dump_printf_loc (MSG_NOTE, vect_location,
-			       "Final SLP tree for instance %p:\n",
-			       (void *) new_instance);
-	      vect_print_slp_graph (MSG_NOTE, vect_location,
-				    SLP_INSTANCE_TREE (new_instance));
-	    }
-
-	  return true;
-	}
+      return true;
     }
   /* Failed to SLP.  */
 
   /* Try to break the group up into pieces.  */
+  /* ???  Improve this with the matches[] improvements.  */
   if (*limit > 0 && kind == slp_inst_kind_store)
     {
       /* ???  We could delay all the actual splitting of store-groups
 	 until after SLP discovery of the original group completed.
 	 Then we can recurse to vect_build_slp_instance directly.  */
       for (i = 0; i < group_size; i++)
-	if (!matches[i])
+	if (matches[i] != 0)
 	  break;
 
       /* For basic block SLP, try to break the group up into multiples of
@@ -5338,7 +5364,6 @@ vect_analyze_slp_instance (vec_info *vinfo,
 	  /* Analyze the stored values and pinch them together with
 	     a permute node so we can preserve the whole store group.  */
 	  auto_vec<slp_tree> rhs_nodes;
-	  poly_uint64 max_nunits = 1;
 
 	  unsigned int rhs_common_nlanes = 0;
 	  unsigned int start = 0, end = i;
@@ -5349,14 +5374,11 @@ vect_analyze_slp_instance (vec_info *vinfo,
 	      substmts.create (end - start);
 	      for (unsigned j = start; j < end; ++j)
 		substmts.quick_push (scalar_stmts[j]);
-	      max_nunits = 1;
 	      node = vect_build_slp_tree (vinfo, substmts,
-					  &max_nunits,
 					  matches, limit, &tree_size, bst_map);
 	      if (node)
 		{
 		  rhs_nodes.safe_push (node);
-		  vect_update_max_nunits (&max_nunits, node->max_nunits);
 		  if (start == 0)
 		    rhs_common_nlanes = SLP_TREE_LANES (node);
 		  else if (rhs_common_nlanes != SLP_TREE_LANES (node))
@@ -5386,11 +5408,11 @@ vect_analyze_slp_instance (vec_info *vinfo,
 		     build at a mismatch but the matching part hard-fails
 		     later.  As we know we arrived here with a group
 		     larger than one try a group of size one!  */
-		  if (!matches[0])
+		  if (matches[0] != 0)
 		    end = start + 1;
 		  else
 		    for (unsigned j = start; j < end; j++)
-		      if (!matches[j - start])
+		      if (matches[j - start] != 0)
 			{
 			  end = j;
 			  break;
@@ -5420,7 +5442,6 @@ vect_analyze_slp_instance (vec_info *vinfo,
 					       SLP_TREE_CHILDREN
 						 (rhs_nodes[0]).length ());
 	      SLP_TREE_VECTYPE (node) = SLP_TREE_VECTYPE (rhs_nodes[0]);
-	      node->max_nunits = max_nunits;
 	      node->ldst_lanes = true;
 	      SLP_TREE_CHILDREN (node)
 		.reserve_exact (SLP_TREE_CHILDREN (rhs_nodes[0]).length ()
@@ -5437,8 +5458,7 @@ vect_analyze_slp_instance (vec_info *vinfo,
 		child->refcnt++;
 	    }
 	  else
-	    node = vect_build_slp_store_interleaving (rhs_nodes, scalar_stmts,
-						      max_nunits);
+	    node = vect_build_slp_store_interleaving (rhs_nodes, scalar_stmts);
 
 	  while (!rhs_nodes.is_empty ())
 	    vect_free_slp_tree (rhs_nodes.pop ());
@@ -5718,12 +5738,10 @@ vect_lower_load_permutations (loop_vec_info loop_vinfo,
 	}
       for (unsigned i = 0; i < DR_GROUP_GAP (first); ++i)
 	stmts.quick_push (NULL);
-      poly_uint64 max_nunits = 1;
-      bool *matches = XALLOCAVEC (bool, group_lanes);
+      match_elt_t *matches = XALLOCAVEC (match_elt_t, group_lanes);
       unsigned limit = 1;
       unsigned tree_size = 0;
-      slp_tree l0 = vect_build_slp_tree (loop_vinfo, stmts,
-					 &max_nunits, matches, &limit,
+      slp_tree l0 = vect_build_slp_tree (loop_vinfo, stmts, matches, &limit,
 					 &tree_size, bst_map);
       gcc_assert (!SLP_TREE_LOAD_PERMUTATION (l0).exists ());
 
@@ -5834,7 +5852,6 @@ vect_lower_load_permutations (loop_vec_info loop_vinfo,
 	  SLP_TREE_LANE_PERMUTATION (p) = perm;
 	  SLP_TREE_VECTYPE (p) = SLP_TREE_VECTYPE (load);
 	  SLP_TREE_LANES (p) = perm.length ();
-	  SLP_TREE_REPRESENTATIVE (p) = SLP_TREE_REPRESENTATIVE (load);
 	  /* ???  As we have scalar stmts for this intermediate permute we
 	     could CSE it via bst_map but we do not want to pick up
 	     another SLP node with a load permutation.  We instead should
@@ -5853,6 +5870,7 @@ vect_lower_load_permutations (loop_vec_info loop_vinfo,
       SLP_TREE_LANE_PERMUTATION (load) = final_perm;
       SLP_TREE_CHILDREN (load).create (1);
       SLP_TREE_CHILDREN (load).quick_push (l0);
+      SLP_TREE_REPRESENTATIVE (load) = NULL;
     }
 }
 
@@ -6817,8 +6835,10 @@ struct loop *
 vect_optimize_slp_pass::containing_loop (slp_tree node)
 {
   stmt_vec_info rep = SLP_TREE_REPRESENTATIVE (node);
+  /* ???  This is imprecise, VEC_PERM nodes do not have a representative
+     but are laid out close to their children.  */
   if (!rep)
-    return ENTRY_BLOCK_PTR_FOR_FN (cfun)->loop_father;
+    return m_vinfo->bbs[0]->loop_father;
   return gimple_bb (vect_orig_stmt (rep)->stmt)->loop_father;
 }
 
@@ -7440,10 +7460,10 @@ vect_optimize_slp_pass::start_choosing_layouts ()
       auto &partition = m_partitions[vertex.partition];
       slp_tree node = vertex.node;
 
+      vertex.weight = vect_slp_node_weight (m_vinfo, node);
+
       if (stmt_vec_info rep = SLP_TREE_REPRESENTATIVE (node))
 	{
-	  vertex.weight = vect_slp_node_weight (node);
-
 	  /* We do not handle stores with a permutation, so all
 	     incoming permutations must have been materialized.
 
@@ -7993,7 +8013,6 @@ vect_optimize_slp_pass::get_result_with_layout (slp_tree node,
 	  if (to_layout_i != 0)
 	    vect_slp_permute (m_perms[to_layout_i], stmts, true);
 	}
-      SLP_TREE_REPRESENTATIVE (result) = SLP_TREE_REPRESENTATIVE (node);
       SLP_TREE_LANES (result) = num_lanes;
       SLP_TREE_VECTYPE (result) = SLP_TREE_VECTYPE (node);
       result->vertex = -1;
@@ -8575,7 +8594,8 @@ vect_cse_slp_node_parts (hash_set<slp_tree> &visited,
       && SLP_TREE_SCALAR_STMTS (node)[0]
       /* Avoid touching loads which need care with load permutations
 	 and specialities like load-lane representations.  */
-      && !STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (node)))
+      && (SLP_TREE_PERMUTE_P (node)
+	  || !STMT_VINFO_DATA_REF (SLP_TREE_REPRESENTATIVE (node))))
     for (slp_tree cand
 	 : part_starts[gimple_uid (SLP_TREE_SCALAR_STMTS (node)[0]->stmt)])
       /* ???  There is a possible ordering/optimality problem in that
@@ -8721,16 +8741,19 @@ vect_update_slp_vf_for_node (slp_tree node, poly_uint64 &vf,
     vect_update_slp_vf_for_node (child, vf, visited);
 
   /* We do not visit SLP nodes for constants or externals - those neither
-     have a vector type set yet (vectorizable_* does this) nor do they
-     have max_nunits set.  Instead we rely on internal nodes max_nunit
-     to cover constant/external operands.
+     have a vector type set yet (vectorizable_* does this).
      Note that when we stop using fixed size vectors externs and constants
      shouldn't influence the (minimum) vectorization factor, instead
      vectorizable_* should honor the vectorization factor when trying to
      assign vector types to constants and externals and cause iteration
      to a higher vectorization factor when required.  */
+  tree vectype = SLP_TREE_VECTYPE (node);
+  if (!vectype)
+    /* OMP SIMD calls w/o LHS have no SLP_TREE_VECTYPE set.  */
+    return;
   poly_uint64 node_vf
-    = calculate_unrolling_factor (node->max_nunits, SLP_TREE_LANES (node));
+    = calculate_unrolling_factor (TYPE_VECTOR_SUBPARTS (vectype),
+				  SLP_TREE_LANES (node));
   vf = force_common_multiple (vf, node_vf);
 
   /* For permute nodes that are fed from externs or constants we have to
@@ -8740,7 +8763,7 @@ vect_update_slp_vf_for_node (slp_tree node, poly_uint64 &vf,
       if (SLP_TREE_DEF_TYPE (child) != vect_internal_def)
 	{
 	  poly_uint64 child_vf
-	    = calculate_unrolling_factor (node->max_nunits,
+	    = calculate_unrolling_factor (TYPE_VECTOR_SUBPARTS (vectype),
 					  SLP_TREE_LANES (child));
 	  vf = force_common_multiple (vf, child_vf);
 	}
@@ -8876,6 +8899,7 @@ vect_slp_analyze_node_operations_1 (vec_info *vinfo, slp_tree node,
   /* Handle purely internal nodes.  */
   if (SLP_TREE_PERMUTE_P (node))
     {
+      gcc_checking_assert (!SLP_TREE_REPRESENTATIVE (node));
       if (!vectorizable_slp_permutation (vinfo, NULL, node, cost_vec))
 	return false;
 
@@ -9036,11 +9060,41 @@ vect_scalar_ops_slice_hash::equal (const value_type &s1,
   return true;
 }
 
+/* Like vect_get_num_copies but N copies of the vector might have
+   excess elements in the last vector.  Stores the number of excess
+   elements in the last vector in *EXCESS_ELTS.
+   Returns false if *NVECTORS or *EXCESS_ELTS cannot be computed.  */
+
+bool
+vect_get_num_copies_for_invariant (vec_info *vinfo, slp_tree node,
+				   unsigned *nvectors,
+				   unsigned *excess_elts)
+{
+  poly_uint64 vf;
+
+  if (loop_vec_info loop_vinfo = dyn_cast <loop_vec_info> (vinfo))
+    vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+  else
+    vf = 1;
+  vf *= SLP_TREE_LANES (node);
+
+  tree vectype = SLP_TREE_VECTYPE (node);
+  uint64_t rem;
+  if (can_div_away_from_zero_p (vf, TYPE_VECTOR_SUBPARTS (vectype),
+				nvectors)
+      && (TYPE_VECTOR_SUBPARTS (vectype) * *nvectors - vf) .is_constant (&rem))
+    {
+      *excess_elts = rem;
+      return true;
+    }
+  return false;
+}
+
 /* Compute the prologue cost for invariant or constant operands represented
    by NODE.  */
 
 static void
-vect_prologue_cost_for_slp (vec_info *vinfo, slp_tree node,
+vect_prologue_cost_for_slp (slp_tree node, unsigned nvectors,
 			    stmt_vector_for_cost *cost_vec)
 {
   /* There's a special case of an existing vector, that costs nothing.  */
@@ -9054,7 +9108,6 @@ vect_prologue_cost_for_slp (vec_info *vinfo, slp_tree node,
   unsigned group_size = SLP_TREE_LANES (node);
   unsigned HOST_WIDE_INT const_nunits;
   unsigned nelt_limit;
-  unsigned nvectors = vect_get_num_copies (vinfo, node);
   auto ops = &SLP_TREE_SCALAR_OPS (node);
   auto_vec<unsigned int> starts (nvectors);
   if (TYPE_VECTOR_SUBPARTS (vectype).is_constant (&const_nunits)
@@ -9076,7 +9129,6 @@ vect_prologue_cost_for_slp (vec_info *vinfo, slp_tree node,
     }
   /* ???  We're just tracking whether vectors in a single node are the same.
      Ideally we'd do something more global.  */
-  bool passed = false;
   for (unsigned int start : starts)
     {
       vect_cost_for_stmt kind;
@@ -9086,15 +9138,8 @@ vect_prologue_cost_for_slp (vec_info *vinfo, slp_tree node,
 	kind = scalar_to_vec;
       else
 	kind = vec_construct;
-      /* The target cost hook has no idea which part of the SLP node
-	 we are costing so avoid passing it down more than once.  Pass
-	 it to the first vec_construct or scalar_to_vec part since for those
-	 the x86 backend tries to account for GPR to XMM register moves.  */
-      record_stmt_cost (cost_vec, 1, kind, nullptr,
-			(kind != vector_load && !passed) ? node : nullptr,
+      record_stmt_cost (cost_vec, 1, kind, nullptr, node,
 			vectype, 0, vect_prologue);
-      if (kind != vector_load)
-	passed = true;
     }
 }
 
@@ -9113,7 +9158,7 @@ vect_slp_analyze_node_operations (vec_info *vinfo, slp_tree node,
   int i, j;
   slp_tree child;
 
-  /* Assume we can code-generate all invariants.  */
+  /* Costing and analysis of invariants is delayed.  */
   if (!node
       || SLP_TREE_DEF_TYPE (node) == vect_constant_def
       || SLP_TREE_DEF_TYPE (node) == vect_external_def)
@@ -9216,8 +9261,12 @@ vect_slp_analyze_node_operations (vec_info *vinfo, slp_tree node,
 	      continue;
 	    }
 
-	  /* And cost them.  */
-	  vect_prologue_cost_for_slp (vinfo, child, cost_vec);
+	  /* Make sure we can generate them and then cost them.  */
+	  unsigned nvectors, excess_elts;
+	  if (!vect_get_num_copies_for_invariant (vinfo, child, &nvectors,
+						  &excess_elts))
+	    return false;
+	  vect_prologue_cost_for_slp (child, nvectors, cost_vec);
 	}
 
   /* If this node or any of its children can't be vectorized, try pruning
@@ -9314,7 +9363,10 @@ vect_bb_slp_mark_live_stmts (bb_vec_info bb_vinfo, slp_tree node,
 				       gimple_bb (last_stmt)))
 		    can_insert = false;
 		}
-	      else if (!vect_stmt_dominates_stmt_p (last_stmt, use_stmt))
+	      /* As we instert after last_stmt it may not be the use_stmt
+		 itself.  */
+	      else if (last_stmt == use_stmt
+		       || !vect_stmt_dominates_stmt_p (last_stmt, use_stmt))
 		can_insert = false;
 	      if (!can_insert)
 		{
@@ -9461,9 +9513,14 @@ add_slp_costs (vector_costs *costs, stmt_vector_for_cost& cost_vec)
       while (end < cost_vec.length ()
 	     && cost_vec[start].node == cost_vec[end].node)
 	end++;
-      costs->add_slp_cost (cost_vec[start].node,
-			   array_slice<stmt_info_for_cost>
-			     (cost_vec.begin () + start, end - start));
+      if (cost_vec[start].node)
+	costs->add_slp_cost (cost_vec[start].node,
+			     array_slice<stmt_info_for_cost>
+			       (cost_vec.begin () + start, end - start));
+      else
+	costs->vector_costs::add_slp_cost (cost_vec[start].node,
+			     array_slice<stmt_info_for_cost>
+			       (cost_vec.begin () + start, end - start));
       start = end;
     }
 }
@@ -9901,57 +9958,71 @@ vect_bb_vectorization_profitable_p (bb_vec_info bb_vinfo,
       li_scalar_costs.quick_push (std::make_pair (l, cost));
     }
   /* Use a random used loop as fallback in case the first vector_costs
-     entry does not have a stmt_info associated with it.  */
+     entry does not have a location associated with it.  */
   unsigned l = li_scalar_costs[0].first;
   FOR_EACH_VEC_ELT (vector_costs, i, cost)
     {
-      /* We inherit from the previous COST, invariants, externals and
-	 extracts immediately follow the cost for the related stmt.  */
-      if (cost->stmt_info)
+      /* Use SLP node placement according to the computed schedule.  */
+      if (cost->node && cost->node->si)
+	l = gimple_bb (cost->node->si)->loop_father->num;
+      /* For schedules at region boundary use the region entry loop.  */
+      else if (cost->node)
+	l = bb_vinfo->bbs[0]->loop_father->num;
+      /* SLP instance root stmts do not have an associated SLP node.  */
+      else if (cost->stmt_info)
 	l = gimple_bb (cost->stmt_info->stmt)->loop_father->num;
+      /* And since vect_prologue_cost_for_slp can end up costing with
+	 neither, inherit from the previous node.  */
       li_vector_costs.quick_push (std::make_pair (l, cost));
     }
   li_scalar_costs.stablesort (li_cost_vec_cmp, NULL);
   li_vector_costs.stablesort (li_cost_vec_cmp, NULL);
+
+  unsigned total_vec_outside_cost = 0;
+  unsigned total_vec_inside_cost = 0;
+  unsigned total_scalar_cost = 0;
 
   /* Now cost the portions individually.  */
   unsigned vi = 0;
   unsigned si = 0;
   bool profitable = true;
   while (si < li_scalar_costs.length ()
-	 && vi < li_vector_costs.length ())
+	 || vi < li_vector_costs.length ())
     {
-      unsigned sl = li_scalar_costs[si].first;
-      unsigned vl = li_vector_costs[vi].first;
-      if (sl != vl)
+      unsigned sl
+	= si < li_scalar_costs.length () ? li_scalar_costs[si].first : -1U;
+      unsigned vl
+	= vi < li_vector_costs.length () ? li_vector_costs[vi].first : -1U;
+
+      class vector_costs *scalar_target_cost_data = nullptr;
+      scalar_cost = 0;
+      if (sl <= vl)
 	{
 	  if (dump_enabled_p ())
 	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "Scalar %d and vector %d loop part do not "
-			     "match up, skipping scalar part\n", sl, vl);
-	  /* Skip the scalar part, assuming zero cost on the vector side.  */
+			     "Scalar cost for part in loop %d\n", sl);
+	  scalar_target_cost_data = init_cost (bb_vinfo, true);
 	  do
 	    {
+	      add_stmt_cost (scalar_target_cost_data,
+			     li_scalar_costs[si].second);
 	      si++;
 	    }
 	  while (si < li_scalar_costs.length ()
 		 && li_scalar_costs[si].first == sl);
-	  continue;
+	  scalar_target_cost_data->finish_cost (nullptr);
+	  scalar_cost = scalar_target_cost_data->body_cost ();
+	  total_scalar_cost += scalar_cost;
+	  if (sl < vl)
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (MSG_NOTE, vect_location,
+				 "Scalar %d loop part does not "
+				 "have corresponding vector part\n", sl);
+	      delete scalar_target_cost_data;
+	      continue;
+	    }
 	}
-
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_NOTE, vect_location,
-			 "Scalar cost for part in loop %d\n", sl);
-      class vector_costs *scalar_target_cost_data = init_cost (bb_vinfo, true);
-      do
-	{
-	  add_stmt_cost (scalar_target_cost_data, li_scalar_costs[si].second);
-	  si++;
-	}
-      while (si < li_scalar_costs.length ()
-	     && li_scalar_costs[si].first == sl);
-      scalar_target_cost_data->finish_cost (nullptr);
-      scalar_cost = scalar_target_cost_data->body_cost ();
 
       /* Complete the target-specific vector cost calculation.  */
       if (dump_enabled_p ())
@@ -9971,15 +10042,30 @@ vect_bb_vectorization_profitable_p (bb_vec_info bb_vinfo,
       vec_prologue_cost = vect_target_cost_data->prologue_cost ();
       vec_inside_cost = vect_target_cost_data->body_cost ();
       vec_epilogue_cost = vect_target_cost_data->epilogue_cost ();
-      delete scalar_target_cost_data;
+      if (scalar_target_cost_data)
+	delete scalar_target_cost_data;
       delete vect_target_cost_data;
 
       vec_outside_cost = vec_prologue_cost + vec_epilogue_cost;
 
+      total_vec_outside_cost += vec_outside_cost;
+      total_vec_inside_cost += vec_inside_cost;
+
+      if (sl > vl && dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "Vector %d loop part does not "
+			 "have corresponding scalar part\n", vl);
+
+      /* When this is vector costs for the region entry delay costing
+	 and instead only require the total costs to be profitable.  */
+      if (vl == (unsigned) bb_vinfo->bbs[0]->loop_father->num)
+	continue;
+
       if (dump_enabled_p ())
 	{
 	  dump_printf_loc (MSG_NOTE, vect_location,
-			   "Cost model analysis for part in loop %d:\n", sl);
+			   "Cost model analysis for part in loop %d:\n",
+			   std::min (sl, vl));
 	  dump_printf (MSG_NOTE, "  Vector cost: %d\n",
 		       vec_inside_cost + vec_outside_cost);
 	  dump_printf (MSG_NOTE, "  Scalar cost: %d\n", scalar_cost);
@@ -9993,14 +10079,20 @@ vect_bb_vectorization_profitable_p (bb_vec_info bb_vinfo,
       if (vec_outside_cost + vec_inside_cost > scalar_cost)
 	profitable = false;
     }
-  if (profitable && vi < li_vector_costs.length ())
+
+  if (dump_enabled_p ())
     {
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_NOTE, vect_location,
-			 "Excess vector cost for part in loop %d:\n",
-			 li_vector_costs[vi].first);
-      profitable = false;
+      dump_printf_loc (MSG_NOTE, vect_location,
+		       "Cost model analysis for whole subgraph:\n");
+      dump_printf (MSG_NOTE, "  Vector cost: %d\n",
+		   total_vec_inside_cost + total_vec_outside_cost);
+      dump_printf (MSG_NOTE, "  Scalar cost: %d\n", total_scalar_cost);
     }
+
+  /* For the case where the outermost region had no scalar cost require
+     overall profitability.  */
+  if (total_vec_outside_cost + total_vec_inside_cost > total_scalar_cost)
+    profitable = false;
 
   /* Unset visited flag.  This is delayed when the subgraph is profitable
      and we process the loop for remaining unvectorized if-converted code.  */
@@ -10981,7 +11073,11 @@ vect_create_constant_vectors (vec_info *vinfo, slp_tree op_node)
   /* We always want SLP_TREE_VECTYPE (op_node) here correctly set.  */
   vector_type = SLP_TREE_VECTYPE (op_node);
 
-  unsigned int number_of_vectors = vect_get_num_copies (vinfo, op_node);
+  unsigned int number_of_vectors, excess_elts;
+  bool res = vect_get_num_copies_for_invariant (vinfo, op_node,
+						&number_of_vectors,
+						&excess_elts);
+  gcc_assert (res);
   SLP_TREE_VEC_DEFS (op_node).create (number_of_vectors);
   auto_vec<tree> voprnds (number_of_vectors);
 
@@ -11006,13 +11102,16 @@ vect_create_constant_vectors (vec_info *vinfo, slp_tree op_node)
   if (!TYPE_VECTOR_SUBPARTS (vector_type).is_constant (&nunits))
     nunits = group_size;
 
-  number_of_copies = nunits * number_of_vectors / group_size;
+  number_of_copies = (nunits * number_of_vectors - excess_elts) / group_size;
 
-  number_of_places_left_in_vector = nunits;
   constant_p = true;
   tree uniform_elt = NULL_TREE;
   tree_vector_builder elts (vector_type, nunits, 1);
   elts.quick_grow (nunits);
+  /* Zero-pad the last vector if necessary.  */
+  number_of_places_left_in_vector = nunits - excess_elts;
+  for (i = nunits; i > number_of_places_left_in_vector; --i)
+    elts[i-1] = build_zero_cst (TREE_TYPE (vector_type));
   stmt_vec_info insert_after = NULL;
   for (j = 0; j < number_of_copies; j++)
     {
@@ -11155,9 +11254,13 @@ vect_create_constant_vectors (vec_info *vinfo, slp_tree op_node)
         }
     }
 
+  gcc_assert (number_of_places_left_in_vector == nunits);
+
   /* Since the vectors are created in the reverse order, we should invert
      them.  */
   vec_num = voprnds.length ();
+  gcc_checking_assert (vec_num > 0);
+
   for (j = vec_num; j != 0; j--)
     {
       vop = voprnds[j - 1];
@@ -12290,7 +12393,8 @@ vect_schedule_slp_node (vec_info *vinfo,
       if (is_a <bb_vec_info> (vinfo)
 	  && !SLP_TREE_PERMUTE_P (node)
 	  && (!last_stmt
-	      || gimple_bb (last_stmt) != gimple_bb (stmt_info->stmt))
+	      || !dominated_by_p (CDI_DOMINATORS, gimple_bb (last_stmt),
+				  gimple_bb (stmt_info->stmt)))
 	  && gimple_could_trap_p (stmt_info->stmt))
 	{
 	  /* We've constrained possibly trapping operations to all come
@@ -12299,10 +12403,14 @@ vect_schedule_slp_node (vec_info *vinfo,
 	     This is only necessary for BB vectorization since for loop vect
 	     all operations are in a single BB and scalar stmt based
 	     placement doesn't play well with epilogue vectorization.  */
-	  gcc_assert (!last_stmt
-		      || dominated_by_p (CDI_DOMINATORS,
-					 gimple_bb (stmt_info->stmt),
-					 gimple_bb (last_stmt)));
+	  if (last_stmt
+	      && !dominated_by_p (CDI_DOMINATORS,
+				  gimple_bb (stmt_info->stmt),
+				  gimple_bb (last_stmt)))
+	    {
+	      gcc_assert (place_only);
+	      return false;
+	    }
 	  si = gsi_after_labels (gimple_bb (stmt_info->stmt));
 	  last_stmt = gsi_stmt (si);
 	}
@@ -12471,19 +12579,17 @@ vect_remove_slp_scalar_calls (vec_info *vinfo, slp_tree node)
 void
 vectorize_slp_instance_root_stmt (vec_info *vinfo, slp_tree node, slp_instance instance)
 {
-  gassign *rstmt = NULL;
-
   if (instance->kind == slp_inst_kind_ctor)
     {
+      tree new_def;
       if (SLP_TREE_VEC_DEFS (node).length () == 1)
 	{
-	  tree vect_lhs = SLP_TREE_VEC_DEFS (node)[0];
+	  new_def = SLP_TREE_VEC_DEFS (node)[0];
 	  tree root_lhs = gimple_get_lhs (instance->root_stmts[0]->stmt);
 	  if (!useless_type_conversion_p (TREE_TYPE (root_lhs),
-					  TREE_TYPE (vect_lhs)))
-	    vect_lhs = build1 (VIEW_CONVERT_EXPR, TREE_TYPE (root_lhs),
-			       vect_lhs);
-	  rstmt = gimple_build_assign (root_lhs, vect_lhs);
+					  TREE_TYPE (new_def)))
+	    new_def = build1 (VIEW_CONVERT_EXPR, TREE_TYPE (root_lhs),
+			       new_def);
 	}
       else
 	{
@@ -12498,12 +12604,15 @@ vectorize_slp_instance_root_stmt (vec_info *vinfo, slp_tree node, slp_instance i
 	     do not match.  */
 	  FOR_EACH_VEC_ELT (SLP_TREE_VEC_DEFS (node), j, child_def)
 	    CONSTRUCTOR_APPEND_ELT (v, NULL_TREE, child_def);
-	  tree lhs = gimple_get_lhs (instance->root_stmts[0]->stmt);
 	  tree rtype
 	    = TREE_TYPE (gimple_assign_rhs1 (instance->root_stmts[0]->stmt));
-	  tree r_constructor = build_constructor (rtype, v);
-	  rstmt = gimple_build_assign (lhs, r_constructor);
+	  new_def = build_constructor (rtype, v);
 	}
+
+      gimple_stmt_iterator rgsi = gsi_for_stmt (instance->root_stmts[0]->stmt);
+      gimple_assign_set_rhs_from_tree (&rgsi, new_def);
+      update_stmt (gsi_stmt (rgsi));
+      return;
     }
   else if (instance->kind == slp_inst_kind_bb_reduc)
     {
@@ -12606,16 +12715,12 @@ vectorize_slp_instance_root_stmt (vec_info *vinfo, slp_tree node, slp_instance i
     }
   else
     gcc_unreachable ();
-
-  gcc_assert (rstmt);
-
-  gimple_stmt_iterator rgsi = gsi_for_stmt (instance->root_stmts[0]->stmt);
-  gsi_replace (&rgsi, rstmt, true);
 }
 
 struct slp_scc_info
 {
   bool on_stack;
+  bool res;
   int dfs;
   int lowlink;
 };
@@ -12641,10 +12746,12 @@ vect_schedule_scc (vec_info *vinfo, slp_tree node, slp_instance instance,
       info->on_stack = false;
       bool res = vect_schedule_slp_node (vinfo, node, instance, place_only);
       gcc_assert (res);
-      return true;
+      info->res = res;
+      return res;
     }
 
   info->on_stack = true;
+  info->res = true;
   stack.safe_push (node);
 
   bool res = true;
@@ -12667,6 +12774,8 @@ vect_schedule_scc (vec_info *vinfo, slp_tree node, slp_instance instance,
 	}
       else if (child_info->on_stack)
 	info->lowlink = MIN (info->lowlink, child_info->dfs);
+      else
+	res &= child_info->res;
     }
   if (info->lowlink != info->dfs)
     return res;
@@ -12679,6 +12788,7 @@ vect_schedule_scc (vec_info *vinfo, slp_tree node, slp_instance instance,
       stack.pop ();
       info->on_stack = false;
       res &= vect_schedule_slp_node (vinfo, node, instance, place_only);
+      info->res = res;
       if (!SLP_TREE_PERMUTE_P (node)
 	  && is_a <gphi *> (SLP_TREE_REPRESENTATIVE (node)->stmt))
 	phis_to_fixup.quick_push (node);
@@ -12695,6 +12805,9 @@ vect_schedule_scc (vec_info *vinfo, slp_tree node, slp_instance instance,
 	 for only back-reachable nodes).  But it's simpler to just
 	 iterate and schedule those that are ready.  */
       unsigned todo = stack.length () - last_idx;
+      auto_vec<slp_tree, 4> saved_scc (todo);
+      memcpy (saved_scc.address (), stack.address ()[last_idx + 1],
+	      sizeof (slp_tree) * todo);
       do
 	{
 	  for (int idx = stack.length () - 1; idx >= last_idx; --idx)
@@ -12706,31 +12819,32 @@ vect_schedule_scc (vec_info *vinfo, slp_tree node, slp_instance instance,
 			  && is_a <gphi *> (SLP_TREE_REPRESENTATIVE (entry)->stmt));
 	      bool ready = !phi;
 	      FOR_EACH_VEC_ELT (SLP_TREE_CHILDREN (entry), i, child)
-		  if (!child)
-		    {
-		      gcc_assert (phi);
-		      ready = true;
-		      break;
-		    }
-		  else if (scc_info.get (child)->on_stack)
-		    {
-		      if (!phi)
-			{
-			  ready = false;
-			  break;
-			}
-		    }
-		  else
-		    {
-		      if (phi)
-			{
-			  ready = true;
-			  break;
-			}
-		    }
+		if (!child)
+		  {
+		    gcc_assert (phi);
+		    ready = true;
+		    break;
+		  }
+		else if (scc_info.get (child)->on_stack)
+		  {
+		    if (!phi)
+		      {
+			ready = false;
+			break;
+		      }
+		  }
+		else
+		  {
+		    if (phi)
+		      {
+			ready = true;
+			break;
+		      }
+		  }
 	      if (ready)
 		{
-		  vect_schedule_slp_node (vinfo, entry, instance, place_only);
+		  res &= vect_schedule_slp_node (vinfo, entry, instance,
+						 place_only);
 		  scc_info.get (entry)->on_stack = false;
 		  stack[idx] = NULL;
 		  todo--;
@@ -12740,6 +12854,10 @@ vect_schedule_scc (vec_info *vinfo, slp_tree node, slp_instance instance,
 	    }
 	}
       while (todo != 0);
+
+      /* Push the scheduling result to all of the SCC.  */
+      for (slp_tree entry : saved_scc)
+	scc_info.get (entry)->res = res;
 
       /* Pop the SCC.  */
       stack.truncate (last_idx);
@@ -12831,19 +12949,26 @@ vect_schedule_slp (vec_info *vinfo, vec<slp_instance> &slp_instances,
 	}
       /* Schedule the tree of INSTANCE, scheduling SCCs in a way to
 	 have a PHI be the node breaking the cycle.  */
-      bool res = true;
-      auto_vec<slp_tree> stack;
-      if (!scc_info.get (node))
-	res &= vect_schedule_scc (vinfo, node, instance, scc_info,
-				  maxdfs, stack, place_only);
+      bool res;
+      if (slp_scc_info *info = scc_info.get (node))
+	res = info->res;
+      else
+	{
+	  auto_vec<slp_tree> stack;
+	  res = vect_schedule_scc (vinfo, node, instance, scc_info,
+				   maxdfs, stack, place_only);
+	}
 
       if (!SLP_INSTANCE_ROOT_STMTS (instance).is_empty ())
 	{
 	  if (place_only)
 	    {
 	      gimple *root_stmt = instance->root_stmts[0]->stmt;
-	      res &= (!node->si || vect_stmt_dominates_stmt_p (node->si,
-							       root_stmt));
+	      res &= (!node->si
+		      /* As we instert after node->si it may not be the
+			 root_stmt itself.  */
+		      || (node->si != root_stmt
+			  && vect_stmt_dominates_stmt_p (node->si, root_stmt)));
 	    }
 	  else
 	    vectorize_slp_instance_root_stmt (vinfo, node, instance);

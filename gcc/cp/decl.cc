@@ -1008,6 +1008,10 @@ wrapup_namespace_globals ()
     {
       for (tree decl : *statics)
 	{
+	  /* Rewrite the REFLECT_EXPR with 0 so that the ME can process it.  */
+	  if (flag_reflection && DECL_INITIAL (decl))
+	    rewrite_null_reflection (DECL_INITIAL (decl));
+
 	  if (warn_unused_function
 	      && TREE_CODE (decl) == FUNCTION_DECL
 	      && DECL_INITIAL (decl) == 0
@@ -5673,7 +5677,20 @@ cxx_init_decl_processing (void)
 			       BUILT_IN_FRONTEND, NULL, NULL_TREE);
   set_call_expr_flags (decl, ECF_NOTHROW | ECF_LEAF);
 
-  integer_two_node = build_int_cst (NULL_TREE, 2);
+  decl = add_builtin_function ("__builtin_is_within_lifetime",
+			       bool_vaftype, CP_BUILT_IN_IS_WITHIN_LIFETIME,
+			       BUILT_IN_FRONTEND, NULL, NULL_TREE);
+  set_call_expr_flags (decl, ECF_NOTHROW | ECF_LEAF);
+  SET_DECL_IMMEDIATE_FUNCTION_P (decl);
+
+  tree void_vaftype = build_varargs_function_type_list (void_type_node,
+							NULL_TREE);
+  decl = add_builtin_function ("__builtin_start_lifetime",
+			       void_vaftype, CP_BUILT_IN_START_LIFETIME,
+			       BUILT_IN_FRONTEND, NULL, NULL_TREE);
+  set_call_expr_flags (decl, ECF_NOTHROW | ECF_LEAF);
+
+  integer_two_node = build_int_cst (integer_type_node, 2);
 
   /* Guess at the initial static decls size.  */
   vec_alloc (static_decls, 500);
@@ -6608,15 +6625,15 @@ start_decl (const cp_declarator *declarator,
       && !processing_template_decl
       && DECL_RESULT (decl)
       && is_auto (TREE_TYPE (DECL_RESULT (decl))))
-    for (tree ca = get_fn_contract_specifiers (decl); ca; ca = TREE_CHAIN (ca))
-      if (POSTCONDITION_P (CONTRACT_STATEMENT (ca))
-	  && POSTCONDITION_IDENTIFIER (CONTRACT_STATEMENT (ca)))
-	{
-	  error_at (DECL_SOURCE_LOCATION (decl),
-		    "postconditions with deduced result name types must only"
-		    " appear on function definitions");
-	  return error_mark_node;
-	}
+    if (tree specs = get_fn_contract_specifiers (decl))
+      for (tree ca : tree_vec_range (specs))
+	if (POSTCONDITION_P (ca) && POSTCONDITION_IDENTIFIER (ca))
+	  {
+	    error_at (DECL_SOURCE_LOCATION (decl),
+		      "postconditions with deduced result name types must only"
+		      " appear on function definitions");
+	    return error_mark_node;
+	  }
   /* Save the DECL_INITIAL value in case it gets clobbered to assist
      with attribute validation.  */
   initial = DECL_INITIAL (decl);
@@ -9994,10 +10011,6 @@ cp_finish_decl (tree decl, tree init, bool init_const_expr_p,
 	    }
 	}
 
-      /* Detect stuff like 'info r = ^^int;' outside a manifestly
-	 constant-evaluated context.  */
-      check_out_of_consteval_use (decl);
-
       /* If this is a local variable that will need a mangled name,
 	 register it now.  We must do this before processing the
 	 initializer for the variable, since the initialization might
@@ -10022,10 +10035,10 @@ cp_finish_decl (tree decl, tree init, bool init_const_expr_p,
 	      walk_tree (&init, notice_forced_label_r, NULL, NULL);
 	      add_local_decl (cfun, decl);
 	    }
-	  if (!consteval_only_p (decl))
-	    /* And make sure it's in the symbol table for
-	       c_parse_final_cleanups to find.  */
-	    varpool_node::get_create (decl);
+	  /* And make sure it's in the symbol table for
+	     c_parse_final_cleanups to find.  */
+	  gcc_checking_assert (!consteval_only_p (decl));
+	  varpool_node::get_create (decl);
 	}
 
       if (flag_openmp
@@ -11099,7 +11112,10 @@ cp_finish_decomp (tree decl, cp_decomp *decomp, bool test_p)
 	  /* For structured bindings used in conditions we need to evaluate
 	     the conversion of decl (aka e in the standard) to bool or
 	     integral/enumeral type (the latter for switch conditions)
-	     before the get methods.  */
+	     before the get methods, as [dcl.struct.bind]/7 requires that:
+	     "The initialization of e and any conversion of e considered as
+	     a decision variable is sequenced before the initialization of
+	     any r_i."  */
 	  tree cond = convert_from_reference (decl);
 	  if (integer_onep (DECL_DECOMP_BASE (decl)))
 	    /* switch condition.  */
@@ -11110,12 +11126,14 @@ cp_finish_decomp (tree decl, cp_decomp *decomp, bool test_p)
 	    cond = contextual_conv_bool (cond, tf_warning_or_error);
 	  if (cond && !error_operand_p (cond))
 	    {
-	      /* Wrap that value into a TARGET_EXPR, emit it right
-		 away and save for later uses in the cp_parse_condition
-		 or its instantiation.  */
-	      cond = get_internal_target_expr (cond);
-	      add_stmt (cond);
-	      DECL_DECOMP_BASE (decl) = cond;
+	      cond = get_temp_regvar (TREE_TYPE (cond), cond);
+	      pushdecl (cond);
+	      /* Set DECL_DECOMP_BASE to cond VAR_DECL wrapped in
+		 NON_LVALUE_EXPR, such that it is considered to be
+		 the condition of a structured binding rather than
+		 structured binding's base variable.  */
+	      DECL_DECOMP_BASE (decl)
+		= build1 (NON_LVALUE_EXPR, TREE_TYPE (cond), cond);
 	    }
 	}
       int save_read = DECL_READ_P (decl);
@@ -12886,12 +12904,6 @@ grokfndecl (tree ctype,
 
   if (DECL_CONSTRUCTOR_P (decl) && !grok_ctor_properties (ctype, decl))
     return NULL_TREE;
-
-  /* Don't call check_consteval_only_fn for defaulted functions.  Those are
-     immediate-escalating functions but at this point DECL_DEFAULTED_P has
-     not been set.  */
-  if (initialized != SD_DEFAULTED)
-    check_consteval_only_fn (decl);
 
   if (ctype == NULL_TREE || check)
     return decl;
@@ -15667,12 +15679,15 @@ grokdeclarator (const cp_declarator *declarator,
 	    if (xobj_parm)
 	      {
 		if (!ctype
-		    && decl_context == NORMAL
+		    && (decl_context == NORMAL || friendp)
 		    && (in_namespace
 			|| !declarator->declarator->u.id.qualifying_scope))
-		  error_at (DECL_SOURCE_LOCATION (xobj_parm),
-			    "a non-member function cannot have "
-			    "an explicit object parameter");
+		  {
+		    error_at (DECL_SOURCE_LOCATION (xobj_parm),
+			      "a non-member function cannot have "
+			      "an explicit object parameter");
+		    is_xobj_member_function = false;
+		  }
 		else
 		  {
 		    if (virtualp)
@@ -15741,11 +15756,12 @@ grokdeclarator (const cp_declarator *declarator,
 		  returned_attrs = attr_chainon (returned_attrs, att);
 	      }
 
-	    /* Actually apply the contract attributes to the declaration.  */
+	    /* Actually apply the contract specifiers to the declaration.  */
 	    if (flag_contracts)
 	      contract_specifiers
-		= attr_chainon (contract_specifiers,
-				declarator->u.function.contract_specifiers);
+		= contract_specifiers_concat
+		    (contract_specifiers,
+		     declarator->u.function.contract_specifiers);
 
 	    if (attrs)
 	      /* [dcl.fct]/2:
@@ -15805,6 +15821,8 @@ grokdeclarator (const cp_declarator *declarator,
 	      && TREE_CODE (type) == FUNCTION_TYPE)
 	    {
 	      memfn_quals |= type_memfn_quals (type);
+	      if (rqual == REF_QUAL_NONE)
+		rqual = type_memfn_rqual (type);
 	      type = build_memfn_type (type,
 				       declarator->u.pointer.class_type,
 				       memfn_quals,

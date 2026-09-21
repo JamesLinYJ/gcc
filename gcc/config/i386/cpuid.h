@@ -75,6 +75,7 @@
 /* Extended Features (%eax == 0x80000021) */
 /* %eax */
 #define bit_AMD_PREFETCHI (1 << 20)
+#define bit_AVX512BMM (1 << 23)
 
 /* Extended Features Leaf (%eax == 7, %ecx == 0) */
 /* %ebx */
@@ -144,6 +145,9 @@
 #define bit_AVXIFMA     (1 << 23)
 #define bit_MOVRS	(1 << 31)
 
+/* %ecx */
+#define bit_ACE		(1 << 11)
+
 /* %edx */
 #define bit_AVXVNNIINT8 (1 << 4)
 #define bit_AVXNECONVERT	(1 << 5)
@@ -166,9 +170,6 @@
 /* %ebx */
 #define bit_AESKLE	( 1<<0 )
 #define bit_WIDEKL	( 1<<2 )
-
-/* Sub leaf (%eax == 0x21) */
-#define bit_AVX512BMM	( 1<<23 )
 
 /* AVX10 sub leaf (%eax == 0x24, %ecx == 1) */
 /* %ecx */

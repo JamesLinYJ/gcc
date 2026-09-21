@@ -40,6 +40,7 @@
 #include <unordered_map>
 #include <vector>
 #include <cwctype>
+#include <limits>
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -211,7 +212,7 @@ const char *__gg__exception_source_file       = NULL ;
 int         __gg__exception_line_number       = 0    ;
 const char *__gg__exception_statement         = NULL ;
 int         __gg__default_compute_error       = 0    ;
-int         __gg__rdigits                     = 0    ;
+int         __gg__fracdigits                     = 0    ;
 int         __gg__nop                         = 0    ;
 int         __gg__main_called                 = 0    ;
 size_t      __gg__entry_index                 = 0    ;
@@ -1376,8 +1377,8 @@ __int128
 __gg__scale_by_power_of_ten_1(__int128 value, int N)
   {
   // This routine is called when the result of the scaling is not allowed to
-  // have non-zero rdigits.  __gg__rdigits is set to 1 when the result is
-  // in the bad zone.  The ultimate caller needs to examine __gg__rdigits to
+  // have non-zero rdigits.  __gg__fracdigits is set to 1 when the result is
+  // in the bad zone.  The ultimate caller needs to examine __gg__fracdigits to
   // decide what to do about it.
 
   // This is a separate routine because of the performance hit caused by the
@@ -1385,21 +1386,21 @@ __gg__scale_by_power_of_ten_1(__int128 value, int N)
   // turned on.
   if( N > 0 )
     {
-    __gg__rdigits = 0;
+    __gg__fracdigits = 0;
     value *= __gg__power_of_ten(N);
     }
   else if( N < 0)
     {
-    // We throwing away the N rightmost digits.  Use __gg__rdigits
+    // We throwing away the N rightmost digits.  Use __gg__fracdigits
     // to let the calling chain know they were non-zero:
     __int128 pot = __gg__power_of_ten(-N);
     if( value % pot)
       {
-      __gg__rdigits = 1;
+      __gg__fracdigits = 1;
       }
     else
       {
-      __gg__rdigits = 0;
+      __gg__fracdigits = 0;
       }
 
     value /= pot;
@@ -1407,7 +1408,7 @@ __gg__scale_by_power_of_ten_1(__int128 value, int N)
   else
     {
     // N is zero
-    __gg__rdigits = 0;
+    __gg__fracdigits = 0;
     }
   return value;
   }
@@ -1635,168 +1636,6 @@ binary_to_native_binary(void      *dest,
         abort();
       }
     }
-  }
-
-static __int128
-int128_to_int128_rounded( cbl_round_t rounded,
-                          __int128    value,
-                          __int128    factor,
-                          __int128    remainder,
-                          int        *compute_error)
-  {
-  // value is signed, and is scaled to the target
-  GCOB_FP128 fpart = ((GCOB_FP128)remainder) / ((GCOB_FP128)factor);
-  __int128 retval = value;
-
-  if(rounded == nearest_even_e
-     && fpart != GCOB_FP128_LITERAL (-0.5)
-     && fpart != GCOB_FP128_LITERAL (0.5))
-    {
-    // "bankers rounding" has been requested.
-    //
-    // Since the fraction is not 0.5, this is an ordinary rounding
-    // problem
-    rounded =  nearest_away_from_zero_e;
-    }
-
-  switch(rounded)
-    {
-    case truncation_e:
-      break;
-
-    case nearest_away_from_zero_e:
-      {
-      // This is ordinary rounding, like you learned in grade school
-      // 0.0 through 0.4 becomes 0
-      // 0.5 through 0.9 becomes 1
-      if( value < 0 )
-        {
-        if( fpart <= GCOB_FP128_LITERAL(-0.5) )
-          {
-          retval -= 1;
-          }
-        }
-      else
-        {
-        if( fpart >= GCOB_FP128_LITERAL(0.5) )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case away_from_zero_e:
-      {
-      // zero stays zero, otherwise head for the next number away from zero
-      if( value < 0 )
-        {
-        if( fpart != 0 )
-          {
-          retval -= 1;
-          }
-        }
-      else
-        {
-        if( fpart != 0 )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case nearest_toward_zero_e:
-      {
-      // 0.0 through 0.5 becomes 0
-      // 0.6 through 0.9 becomes 1
-      if( value < 0 )
-        {
-        if( fpart < GCOB_FP128_LITERAL(-0.5) )
-          {
-          retval -= 1;
-          }
-        }
-      else
-        {
-        if( fpart > GCOB_FP128_LITERAL(0.5) )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case toward_greater_e:
-      {
-      if( value > 0 )
-        {
-        if( fpart != 0 )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case toward_lesser_e:
-      {
-      if( value < 0 )
-        {
-        if(fpart != 0)
-          {
-          retval -= 1;
-          }
-        }
-      break;
-      }
-
-    case nearest_even_e:
-      {
-      // This is "banker's rounding"
-      // 3.4 -> 3.0
-      // 3.5 -> 4.0
-      // 3.6 -> 4.0
-
-      // 4.4 -> 4.0
-      // 4.5 -> 4.0
-      // 4.6 -> 5.0
-
-     // We know that the fractional part is 0.5 or -0.5, and we know that
-     // we want 3 to become 4 and for 4 to stay 4.
-
-    if( value < 0 )
-      {
-      if( retval & 1 )
-        {
-        retval -= 1;
-        }
-      }
-    else
-      {
-      if( retval & 1 )
-        {
-        retval += 1;
-        }
-      }
-      break;
-      }
-
-    case prohibited_e:
-      {
-      if( fpart != 0 )
-        {
-        *compute_error |= compute_error_truncate;
-        }
-
-      break;
-      }
-
-    default:
-      abort();
-      break;
-    }
-  return retval;
   }
 
 static __int128
@@ -2065,7 +1904,6 @@ int128_to_field(cblc_field_t   *var,
         // to hold the value we've been given:
         target_rdigits = source_rdigits;
         var->rdigits = target_rdigits;
-        var->digits = MAX_FIXED_POINT_DIGITS;
         }
       else if( var->attr & scaled_e )
         {
@@ -2113,7 +1951,7 @@ int128_to_field(cblc_field_t   *var,
         {
         // The source (value), has fewer rdigits than the target (var)
 
-        // Multiply value by ten until the source_rdigits matches the
+        // Multiply value by a power of ten so that source_rdigits matches the
         // target_rdigits.  No rounding will be necessary
         value *= __gg__power_of_ten(target_rdigits - source_rdigits);
         source_rdigits = target_rdigits;
@@ -2126,15 +1964,11 @@ int128_to_field(cblc_field_t   *var,
         // Extract those extra digits; we'll need them for rounding:
         __int128 factor = __gg__power_of_ten(source_rdigits - target_rdigits);
 
-        __int128 remainder = value % factor;
-        value /= factor;
         source_rdigits = target_rdigits;
-
-        value = int128_to_int128_rounded( rounded,
-                                          value,
-                                          factor,
-                                          remainder,
-                                          compute_error);
+        value = __gg__int128_to_int128_rounded( rounded,
+                                                value,
+                                                factor,
+                                                compute_error);
         }
 
       // The documentation for ROUNDED MODE PHOHIBITED says that if the value
@@ -2150,7 +1984,7 @@ int128_to_field(cblc_field_t   *var,
         // Value is now scaled to the target's target_rdigits
         bool size_error = false;
 
-        bool is_negative = value < 0 ;
+        bool is_negative = var->type != FldPointer && value < 0 ;
 
         if( !(var->attr & signable_e) && is_negative )
           {
@@ -2304,12 +2138,11 @@ int128_to_field(cblc_field_t   *var,
               ach[var->digits] = NULLCH;
 
               // Convert that string according to the PICTURE clause
-              size_error |= __gg__string_to_numeric_edited(
-                                 as_chars( location),
-                                ach,
-                                target_rdigits,
-                                is_negative,
-                                var->picture);
+              __gg__string_to_numeric_edited(as_chars(location),
+                                             ach,
+                                             target_rdigits,
+                                             is_negative,
+                                             var->picture);
               size_t outlength;
               const char *converted = __gg__iconverter(
                                      DEFAULT_SOURCE_ENCODING,
@@ -2447,9 +2280,41 @@ int128_to_field(cblc_field_t   *var,
           *compute_error |= size_error ? compute_error_truncate : 0;
           }
         }
-      }
       break;
+      }
     }
+  }
+
+extern "C"
+int
+__gg__int128_to_ascii_numeric_display(const cblc_field_t  *var,
+                                      unsigned char       *location,
+                                      __int128             value)
+  {
+  bool size_error = false;
+  if( value == 0 && (var->attr & blank_zero_e) )
+    {
+    memset(location, ascii_space, var->capacity);
+    }
+  else
+    {
+    char ach[512];
+    bool is_negative = value < 0;
+
+    // At this point, value is scaled to the target's rdigits
+    size_error |= __gg__binary_to_string_ascii(ach,
+                                               var->digits,
+                                               value);
+    ach[var->digits] = NULLCH;
+
+    // Convert that string according to the PICTURE clause
+    __gg__string_to_numeric_edited(as_chars(location),
+                                       ach,
+                                       var->rdigits,
+                                       is_negative,
+                                       var->picture);
+    }
+  return size_error;
   }
 
 #pragma GCC diagnostic ignored "-Wformat-overflow"
@@ -3500,7 +3365,7 @@ format_for_display_internal(char **dest,
                         + (var->attr & leading_e  ? 1 : 0);
         unsigned char *signloc;
         unsigned char *digits;
-        const unsigned char *digits_e;
+        const unsigned char *digits_r = nullptr;
         // This is the running index into our output destination.
         int index = 0;
         bool is_negative=false;
@@ -3514,7 +3379,7 @@ format_for_display_internal(char **dest,
             // not signable
             signloc  = converted;
             digits   = converted;
-            digits_e = converted + outlength;
+            digits_r = converted + outlength;
             is_negative = false;
             break;
           case 4:
@@ -3522,7 +3387,7 @@ format_for_display_internal(char **dest,
             // internal trailing
             signloc  = converted + outlength-1;
             digits   = converted;
-            digits_e = converted + outlength;
+            digits_r = converted + outlength;
             /*  In ascii, negative is indicated by turning bit 0x40 on.
                 In ebcdic, by turning bit 0x20 off.  In both cases, the result
                 is outside of the range '0' through '9'.  Working this way is
@@ -3610,7 +3475,7 @@ format_for_display_internal(char **dest,
             // internal leading
             signloc  = converted;
             digits   = converted;
-            digits_e = converted + outlength;
+            digits_r = converted + outlength;
             const charmap_t *charmap_src = __gg__get_charmap(var->encoding);
             if( charmap_src->is_like_ebcdic() )
               {
@@ -3691,7 +3556,7 @@ format_for_display_internal(char **dest,
             // separate trailing
             signloc  = converted + outlength-1;
             digits   = converted;
-            digits_e = converted + outlength-1;
+            digits_r = converted + outlength-1;
             switch(*signloc)
               {
               case ascii_plus:
@@ -3714,7 +3579,7 @@ format_for_display_internal(char **dest,
             // separate leading
             signloc  = converted;
             digits   = converted+1;
-            digits_e = converted + outlength;
+            digits_r = converted + outlength;
             is_negative = *signloc == ascii_minus;
             switch(*signloc)
               {
@@ -3736,7 +3601,7 @@ format_for_display_internal(char **dest,
           }
         // We have the sign sorted out; make sure that the digits are valid:
         unsigned char *running_location = digits;
-        while(running_location < digits_e)
+        while(running_location < digits_r)
           {
           if( *running_location < ascii_0 || *running_location > ascii_9 )
             {
@@ -4529,7 +4394,7 @@ extern "C"
 int
 __gg__compare_field_class(const cblc_field_t  *conditional,
                     unsigned char       *conditional_location,
-                    int                  conditional_length,
+                    size_t               conditional_length,
                     cblc_field_t        *list)
   {
   int retval = 1; // Zero means equal
@@ -6882,14 +6747,12 @@ __gg__move( cblc_field_t        *fdest,
                 }
               }
 
-            __gg__int128_to_qualified_field(
-                                  fdest,
-                                  dest_offset,
-                                  dest_size,
-                                  val128.i128,
-                                  val128.rdigits,
-                                  rounded,
-                                  &size_error );
+            size_error = __gg__int128_to_qualified_field(fdest,
+                                                     dest_offset,
+                                                     dest_size,
+                                                     val128.i128,
+                                                     val128.rdigits,
+                                                     rounded);
             break;
             }
 
@@ -6945,14 +6808,12 @@ __gg__move( cblc_field_t        *fdest,
               {
               value128 = -value128;
               }
-            __gg__int128_to_qualified_field(
-                                  fdest,
-                                  dest_offset,
-                                  dest_size,
-                                  value128,
-                                  rdigits,
-                                  rounded,
-                                  &size_error );
+            size_error = __gg__int128_to_qualified_field( fdest,
+                                                          dest_offset,
+                                                          dest_size,
+                                                          value128,
+                                                          rdigits,
+                                                          rounded);
             break;
             }
 
@@ -7005,13 +6866,12 @@ __gg__move( cblc_field_t        *fdest,
                                               fsource,
                                               source_offset,
                                               source_size);
-           __gg__int128_to_qualified_field( fdest,
-                                            dest_offset,
-                                            dest_size,
-                                            val128.i128,
-                                            val128.rdigits,
-                                            rounded,
-                                            &size_error );
+           size_error = __gg__int128_to_qualified_field(fdest,
+                                                        dest_offset,
+                                                        dest_size,
+                                                        val128.i128,
+                                                        val128.rdigits,
+                                                        rounded);
             break;
             }
 
@@ -7288,14 +7148,12 @@ __gg__move_literala(cblc_field_t *field,
           value %= __gg__power_of_ten(field->digits);
           }
         }
-      __gg__int128_to_qualified_field(
-                            field,
-                            field_offset,
-                            field_size,
-                            value,
-                            rdigits,
-                            rounded,
-                            &size_error );
+      size_error = __gg__int128_to_qualified_field( field,
+                                                    field_offset,
+                                                    field_size,
+                                                    value,
+                                                    rdigits,
+                                                    rounded);
       break;
       }
 
@@ -7311,14 +7169,12 @@ __gg__move_literala(cblc_field_t *field,
                                     field->encoding,
                                     strlen,
                                     &rdigits );
-      __gg__int128_to_qualified_field(
-                            field,
-                            field_offset,
-                            field_size,
-                            value,
-                            rdigits,
-                            rounded,
-                            &size_error );
+      size_error = __gg__int128_to_qualified_field( field,
+                                                    field_offset,
+                                                    field_size,
+                                                    value,
+                                                    rdigits,
+                                                    rounded);
       break;
 
     case FldAlphaEdited:
@@ -7825,8 +7681,7 @@ move_string(cblc_field_t *field,
                                       length,
                                       value,
                                       rdigits,
-                                      truncation_e,
-                                      NULL);
+                                      truncation_e);
       break;
       }
 
@@ -7968,169 +7823,6 @@ normalize_for_inspect_format_4(const cblc_field_t  *var,
       }
     }
   return retval;
-  }
-
-extern "C"
-int
-__gg__string(const size_t integers[], const cblc_referlet_t *ref)
-  {
-  // The first integer is the count of identifier-2 values.  Call it N
-  // The following N integers are the counts of each of the identifier-1
-  // values,
-  // one for each identifier-1.  Call them M.
-
-  // The first refer is the target
-  // The second refer is the pointer
-  // The third refer is identifier-2 for N1
-  // That's followed by M1 identifier-1 values
-  // That's followed by identifier2 for N2
-  // And so on
-
-  static const int INDEX_OF_POINTER = 1;
-
-  size_t index_cblc = 0 ;
-
-  // Pick up the target
-  const cblc_field_t *tgt = ref[index_cblc].field;
-
-  // Pick up the target encoding, which according to the ISO specification
-  // controls all the parameters.
-  cbl_encoding_t tgt_encoding = tgt->encoding;
-  charmap_t *charmap = __gg__get_charmap(tgt_encoding);
-  int stride = charmap->stride();
-
-  // Pick up the rest of the parameters
-  size_t tgt_o = ref[index_cblc].offset;
-  size_t tgt_s = ref[index_cblc].size;
-  index_cblc += 1;
-
-  char  *dest         = as_chars(tgt->data + tgt_o);
-  size_t dest_length = tgt_s/stride;
-
-  // Skip over the index of POINTER:
-  index_cblc += 1;
-
-  // Pick up the pointer, if any
-  size_t pointer = 0;
-  int overflow = 0;
-  if( ref[INDEX_OF_POINTER].field )
-    {
-    int p  = (size_t)__gg__int128_from_qualified_field(
-                                                    ref[INDEX_OF_POINTER]
-                                                      .field,
-                                                    ref[INDEX_OF_POINTER]
-                                                      .offset,
-                                                    ref[INDEX_OF_POINTER].size
-                                                    );
-    if( p<0 )
-      {
-      overflow = 1;
-      }
-    pointer = p - 1;
-    }
-
-  // Make sure that the destination pointer is within the destination
-  if( pointer < dest_length )
-    {
-    // We are go for looping through identifier-2 values:
-
-    size_t index_int  = 0;
-
-    // Pick up the number of identifier-2 values
-    size_t N = integers[index_int++];
-
-    for( size_t i=0; i<N; i++ )
-      {
-      // Pick up the number of M identifier-1 values for this list of
-      // identifier-2 values:
-      size_t M = integers[index_int++];
-
-      // Pick up the identifier_2 DELIMITED BY value
-      std::u32string str_id2 = normalize_for_inspect_format_4(
-                                                        ref[index_cblc].field,
-                                                        ref[index_cblc].offset,
-                                                        ref[index_cblc].size,
-                                                        tgt_encoding);
-      index_cblc += 1;
-
-      for(size_t j=0; j<M; j++)
-        {
-        // Pick up the next id-1 source string for the current id-2 delimiter
-        std::u32string str_id1 = normalize_for_inspect_format_4(
-                                                        ref[index_cblc].field,
-                                                        ref[index_cblc].offset,
-                                                        ref[index_cblc].size,
-                                                        tgt_encoding);
-        index_cblc += 1;
-
-        size_t nfound;
-        if( str_id2.size() == 0 )
-          {
-          // No given delimiter means DELIMITED BY SIZE
-          nfound = str_id1.size();
-          }
-        else
-          {
-          // We have an id2, so we look for it inside id1
-          nfound = str_id1.find(str_id2);
-          if( nfound == std::u32string::npos )
-            {
-            nfound = str_id1.size();
-            }
-          }
-
-
-          {
-          // We have found id2 inside id1 at location nfound.
-
-          // Convert the UTF32 to the original encoding:
-          size_t bytes_converted;
-          char *converted = __gg__miconverter(HOST_32_ENCODING,
-                                              tgt_encoding,
-                                              str_id1.data(),
-                                              nfound*width_of_utf32,
-                                              &bytes_converted );
-          size_t k = 0;
-          while(k < nfound)
-            {
-            if( pointer >= dest_length )
-              {
-              overflow = 1;
-              break;
-              }
-            cbl_char_t ch = charmap->getch(converted, k*stride);
-            charmap->putch(ch, dest, pointer*stride);
-            k += 1;
-            pointer += 1;
-            }
-          free(converted);
-          }
-        if( overflow )
-          {
-          break;
-          }
-        }
-      }
-
-    // Update the pointer, if there is one
-    if( ref[INDEX_OF_POINTER].field )
-      {
-      __gg__int128_to_qualified_field(ref[INDEX_OF_POINTER].field,
-                                      ref[INDEX_OF_POINTER].offset,
-                                      ref[INDEX_OF_POINTER].size,
-                                      (__int128)(pointer+1),
-                                      0,
-                                      truncation_e,
-                                      NULL );
-      }
-    }
-  else
-    {
-    // The initial pointer is not inside the destination
-    overflow = 1;
-    }
-
-  return overflow;
   }
 
 static
@@ -8518,8 +8210,7 @@ we_are_done:
                                       length,
                                       value,
                                       rdigits,
-                                      truncation_e,
-                                      NULL);
+                                      truncation_e);
       break;
       }
 
@@ -8541,8 +8232,7 @@ we_are_done:
                                       length,
                                       value,
                                       rdigits,
-                                      truncation_e,
-                                      NULL);
+                                      truncation_e);
       break;
       }
     }
@@ -8687,22 +8377,23 @@ __gg__int128_to_field(cblc_field_t   *tgt,
   }
 
 extern "C"
-void
+int
 __gg__int128_to_qualified_field(cblc_field_t   *tgt,
                                 size_t          offset,
                                 size_t          length,
                                 __int128        value,
                                 int             source_rdigits,
-                                enum cbl_round_t  rounded,
-                                int            *compute_error)
+                                enum cbl_round_t  rounded)
   {
+  int            compute_error = 0;
   int128_to_field(tgt,
                   tgt->data + offset,
                   length ? length : tgt->capacity,
                   value,
                   source_rdigits,
                   rounded,
-                  compute_error);
+                  &compute_error);
+  return compute_error;
   }
 
 static __int128
@@ -9083,7 +8774,7 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   bool leading  = !!(field->attr & leading_e);
   bool separate = !!(field->attr & separate_e);
 
-  char *digits_e = digits+nbytes;
+  char *digits_r = digits+nbytes;
 
   int retval = 1;
   if( size == 0 )
@@ -9116,9 +8807,9 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   if( !leading && separate && signable )
     {
     // Last character must be +/-
-    digits_e -= 1;
-    if(    *digits_e != ascii_plus
-        && *digits_e != ascii_minus )
+    digits_r -= 1;
+    if(    *digits_r != ascii_plus
+        && *digits_r != ascii_minus )
       {
       retval = 0;
       goto done;
@@ -9162,18 +8853,18 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   if( !leading && !separate && signable )
     {
     // The final character is allowed to have a sign bit.
-    digits_e -= 1;
-    if( isdigit(*digits_e) )
+    digits_r -= 1;
+    if( isdigit(*digits_r) )
       {
       goto done;
       }
 
     if( charmap->is_like_ebcdic() )
       {
-      if(    *digits_e == ascii_rbrace
-          || (*digits_e >= ascii_J && *digits_e <= ascii_R) )
+      if(    *digits_r == ascii_rbrace
+          || (*digits_r >= ascii_J && *digits_r <= ascii_R) )
         {
-        *digits_e = ascii_zero;
+        *digits_r = ascii_zero;
         goto done;
         }
       // First character is out of range:
@@ -9182,9 +8873,9 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
       }
     else
       {
-      if( *digits_e >= ascii_p && *digits_e <= ascii_y )
+      if( *digits_r >= ascii_p && *digits_r <= ascii_y )
         {
-        *digits_e = ascii_zero;
+        *digits_r = ascii_zero;
         goto done;
         }
       // First character is out of range:
@@ -9197,7 +8888,7 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   if( retval )
     {
     // all remaining characters are supposed to be zero through nine
-    while( digits < digits_e )
+    while( digits < digits_r )
       {
       if(     *digits<ascii_0
           ||  *digits>ascii_9 )
@@ -10015,323 +9706,6 @@ __gg__assign_value_from_stack(cblc_field_t *dest, __int128 parameter)
     default:
       break;
     }
-  }
-
-extern "C"
-int
-__gg__unstring( const cblc_referlet_t *id2,
-                const cblc_referlet_t *id4,
-                const cblc_referlet_t *id5,
-                const cblc_referlet_t *id6,
-                const cblc_field_t *id1,        // The string being unstring
-                size_t              id1_o,
-                size_t              id1_s,
-                size_t ndelimiteds,       // The number of DELIMITED entries
-                const char *all_flags,    // ALL flags, one per ndelimiteds
-                size_t nreceivers,        // The number of DELIMITER receivers
-                cblc_field_t *id7,        // Character index, start and end
-                size_t        id7_o,
-                size_t        id7_s,
-                cblc_field_t *id8,        // Count of identifier-4 updates
-                size_t        id8_o,
-                size_t        id8_s)
-  {
-  // The names of the parameters are based on the ISO 1989:2014 specification.
-
-  // There are complexities because of figurative constants, including the
-  // LOW-VALUE figurative constant, which precludes the use of string
-  // operations that would be confused by embedded NUL characters.  Dammit.
-
-  // For each delimiter, there is an identifier-4 receiver that must be
-  // resolved.  Each might have an identifier-5 delimiter, and each might have
-  // an identifier-6 count.
-
-  // Initialize the state variables
-  int overflow = 0;
-  int tally = 0;
-  size_t pointer = 1;
-  size_t nreceiver;
-  size_t left=0;
-  size_t right=0;
-
-  std::u32string str_id1;
-  std::vector<std::u32string> delimiters;
-
-  const charmap_t *charmap_id1 = __gg__get_charmap(id1->encoding);
-  int stride_id1 = charmap_id1->stride();
-
-  if( id8  )
-    {
-    tally = (int)__gg__int128_from_qualified_field(id8,
-                                                   id8_o,
-                                                   id8_s);
-    }
-
-  if( id7 )
-    {
-    int p = (int)__gg__int128_from_qualified_field(id7,
-                                                   id7_o,
-                                                   id7_s);
-    if( p < 1 )
-      {
-      overflow = 1;
-      goto done;
-      }
-    pointer = p;
-    }
-
-  // As per the spec, if the string is zero-length; we are done.
-  if( id1_s == 0 )
-    {
-    goto done;
-    }
-
-  // As per the spec, we have an overflow condition if pointer is out of
-  // range:
-  if( pointer > id1_s/stride_id1 )
-    {
-    overflow = 1;
-    goto done;
-    }
-  // pointer is one-based throughout; don't forget that
-
-  /* I thought long and hard about converting things to UTF32 for UNSTRING. It
-     was not obviously necessary.  But, darn it all, sooner or later somebody
-     is going to demand UTF-8 capability and I can't think of any obvious way
-     of being able to handle multibyte codepoints as single characters without
-     doing something like converting to UTF32.  */
-
-  str_id1 = normalize_for_inspect_format_4( id1,
-                                            id1_o,
-                                            id1_s,
-                                            id1->encoding);
-  left = pointer-1;
-  right = str_id1.size();
-  if( ndelimiteds == 0 )
-    {
-    // There are no DELIMITED BY identifier-2 values, so we just peel off
-    // characters from identifier-1 and put them into each identifier-4:
-    for( size_t receiver=0; receiver<nreceivers; receiver++ )
-      {
-      if( left >= right )
-        {
-        // We have run out of input characters.
-        break;
-        }
-      // We will peel off enough characters to fit the receiving id4:
-      size_t id_4_size = id4[receiver].size/stride_id1;
-      if( id4[receiver].field->attr & separate_e )
-        {
-        // The receiver is NumericDisplay with a separate sign, so, as per
-        // the spec, we reduce the size by one character.
-        id_4_size = id4[receiver].size - 1;
-        }
-
-      // Make sure id_4_size doesn't take us past the end of the universe
-      if( left + id_4_size > right )
-        {
-        id_4_size = right - left;
-        }
-
-      // Convert the specified str_id1 characters back to id1->encoding.
-      size_t bytes_converted;
-      const char *converted = __gg__iconverter(HOST_32_ENCODING,
-                                               id1->encoding,
-                                               &str_id1[left],
-                                               (right-left)*width_of_utf32,
-                                               &bytes_converted );
-      char *duped = static_cast<char *>(
-        __gg__memdup(converted, bytes_converted));
-      // Put the converted string into place:
-      __gg__field_from_string(id4[receiver].field,
-                        id4[receiver].offset,
-                        id4[receiver].size,
-                        duped,
-                        bytes_converted);
-      free(duped);
-      // Update the state variables:
-      left += id_4_size;
-      pointer += id_4_size;
-      tally += 1;
-      }
-    goto done;
-    }
-
-  // Arriving here means there is some number of ndelimiteds
-
-  // Convert them to the same encoding as str_id1:
-  for( size_t i=0; i<ndelimiteds; i++ )
-    {
-    std::u32string delimiter
-        = normalize_for_inspect_format_4(id2[i].field,
-                                         id2[i].offset,
-                                         id2[i].size,
-                                         id1->encoding);
-    delimiters.push_back(delimiter);
-    }
-
-  nreceiver = 0;
-  while( left < right )
-    {
-    // Starting at 'left', see if we can find any of the delimiters.  For each
-    // 'left' position, we look through all of the delimiters,
-
-    int    best_delimiter = -1;
-    size_t best_leftmost = right; // This is the location of the start of ALL
-    size_t best_location = right; // This is the location of the last of ALL
-    for( size_t i=0; i<ndelimiteds; i++ )
-      {
-      std::u32string str_id2 = delimiters[i];
-      size_t nfound = str_id1.find(str_id2, left);
-      if( nfound != std::u32string::npos )
-        {
-        // We found a delimiter
-        if( nfound > best_leftmost )
-          {
-          // This delimiter lives to the right of the best one we found so far.
-          // Ignore it, and proceed to the next delimiter.
-          continue;
-          }
-        // This delimiter is the leftmost we've seen so far:
-        best_delimiter = i;
-        best_leftmost  = nfound;
-        best_location  = nfound;
-
-        if( all_flags[i] == ascii_1 )
-          {
-          // This delimiter is flagged as ALL, so we need to see if we have
-          // a flock of them:
-          size_t next = nfound + str_id2.size() ;
-          while( str_id1.find(str_id2, next ) == next )
-            {
-            // We found another consecutive one at next:
-            best_location = next;
-            next += str_id2.size();
-            }
-          }
-        }
-      }
-
-    // If we've used up all receivers, we bail at this point
-    if( nreceiver >= nreceivers )
-      {
-      break;
-      }
-
-    if( best_delimiter == -1 )
-      {
-      // We were unable to find a delimiter, so we eat up the remainder
-      // of the sender:
-      best_leftmost = right;
-      best_location = right;
-      }
-
-    // Apply what we have learned to the next receiver:
-
-    size_t examined = best_leftmost - left;
-
-    // Convert the data from left to leftmost_delimiter back to encoding of
-    // id1:
-    size_t bytes_converted;
-    const char *converted = __gg__iconverter(
-                           HOST_32_ENCODING,
-                           id1->encoding,
-                           &str_id1[left],
-                           (best_leftmost-left)*width_of_utf32,
-                           &bytes_converted );
-    char *duped = static_cast<char *>(
-      __gg__memdup(converted, bytes_converted));
-    // Put the converted string into place:
-    __gg__field_from_string(id4[nreceiver].field,
-                      id4[nreceiver].offset,
-                      id4[nreceiver].size,
-                      duped,
-                      bytes_converted);
-    free(duped);
-    // Update the left edge
-    left = best_location + (best_delimiter > -1
-                            ? delimiters[best_delimiter].size()
-                            : 0) ;
-    if( id5[nreceiver].field )
-      {
-      // The caller wants to know what the delimiter was:
-      if( best_delimiter > -1 )
-        {
-        converted = __gg__iconverter(
-                             HOST_32_ENCODING,
-                             id1->encoding,
-                             delimiters[best_delimiter].data(),
-                             delimiters[best_delimiter].size()*width_of_utf32,
-                             &bytes_converted );
-        duped = static_cast<char *>(__gg__memdup(converted, bytes_converted));
-        __gg__field_from_string(id5[nreceiver].field,
-                          id5[nreceiver].offset,
-                          id5[nreceiver].size,
-                          duped,
-                          bytes_converted);
-        free(duped);
-        }
-      else
-        {
-        // We didn't find a delimiter
-        __gg__field_from_string(id5[nreceiver].field,
-                          id5[nreceiver].offset,
-                          id5[nreceiver].size,
-                          "",
-                          0);
-        }
-      }
-
-    if( id6[nreceiver].field )
-      {
-      __gg__int128_to_qualified_field(id6[nreceiver].field,
-                                      id6[nreceiver].offset,
-                                      id6[nreceiver].size,
-                                      (__int128)examined,
-                                      0,
-                                      truncation_e,
-                                      NULL );
-      }
-
-    // Update the state variables:
-    tally += 1;
-    nreceiver += 1;
-    if( best_delimiter > -1  )
-      {
-      pointer = left+1 ;
-      }
-    }
-
-done:
-
-  if( id8 )
-    {
-    __gg__int128_to_qualified_field(id8,
-                                    id8_o,
-                                    id8_s,
-                                    (__int128)tally,
-                                    0,
-                                    truncation_e,
-                                    NULL );
-    }
-
-  if( id7 )
-    {
-    __gg__int128_to_qualified_field(id7,
-                                    id7_o,
-                                    id7_s,
-                                    (__int128)pointer,
-                                    0,
-                                    truncation_e,
-                                    NULL );
-    }
-
-  if( left < right )
-    {
-    overflow = 1;
-    }
-
-  return overflow;
   }
 
 static std::set<void *> to_be_canceled;
@@ -11527,12 +10901,60 @@ __gg__set_program_list( int program_id,
   }
 
 static std::unordered_map<std::string, void *> already_found;
+static void *
+do_the_dl_thing(const char *directory,
+                const char *unmangled_name,
+                const char *mangled_name)
+  {
+  // Using the GnuCOBOL convention, this code looks first for a file
+  // named unmangled_name.so.  It checks for a function unmangled_name
+  // in that file.  When not found, it checks for mangled_name.
+  void *retval = NULL;
+  void *handle;
+  std::string file;
+  if( directory )
+    {
+    file = directory;
+    file += '/';
+    }
+  file += unmangled_name;
+  file += ".so";
+  handle = dlopen(file.c_str(), RTLD_LAZY|RTLD_NODELETE );
+  if( handle )
+    {
+    retval = dlsym(handle, unmangled_name);
+    if( retval )
+      {
+      already_found[unmangled_name] = retval;
+      }
+    }
+  if( !retval )
+    {
+    file.clear();
+    if( directory )
+      {
+      file = directory;
+      file += '/';
+      }
+    file += mangled_name;
+    file += ".so";
+    handle = dlopen(file.c_str(), RTLD_LAZY|RTLD_NODELETE );
+    if( handle )
+      {
+      retval = dlsym(handle, mangled_name);
+      if( retval )
+        {
+        already_found[mangled_name] = retval;
+        }
+      }
+    }
+  return retval;
+  }
 
 static
 void *
 find_in_dirs(const char *dirs, char *unmangled_name, char *mangled_name)
   {
-
   std::unordered_map<std::string, void *>::const_iterator it =
                     already_found.find(unmangled_name);
 
@@ -11549,64 +10971,35 @@ find_in_dirs(const char *dirs, char *unmangled_name, char *mangled_name)
   void *retval = NULL;
   if( dirs )
     {
-    char directory[1024];
-    char file[1024];
+    std::string directory;
     const char *p = dirs;
     while( !retval && *p )
       {
-      size_t index = 0;
-      while( index < sizeof(directory)-1 && *p && *p != ':' )
+      directory.clear();
+      while( *p && *p != ':' )
         {
-        directory[index++] = *p++;
+        directory += *p++;
         }
-      directory[index++] = '\0';
       if( *p == ':' )
         {
         p += 1;
         }
       // directory is the next one for us to check:
-      DIR *dir = opendir(directory);
+      DIR *dir = opendir(directory.c_str());
       if( dir )
         {
-        while( !retval )
-          {
-          const dirent *entry = readdir(dir);
-          if( !entry )
-            {
-            break;
-            }
-          size_t len = strlen(entry->d_name);
-          if(    len > 3
-              && entry->d_name[len-3] == '.'
-              && entry->d_name[len-2] == 's'
-              && entry->d_name[len-1] == 'o'
-              )
-            {
-            strcpy(file, directory);
-            strcat(file, "/");
-            strcat(file, entry->d_name);
-            void *handle = dlopen(file, RTLD_LAZY|RTLD_NODELETE );
-            if( handle )
-              {
-              retval = dlsym(handle, unmangled_name);
-              if( retval )
-                {
-                already_found[unmangled_name] = retval;
-                break;
-                }
-              retval = dlsym(handle, mangled_name);
-              if( retval )
-                {
-                already_found[mangled_name] = retval;
-                break;
-                }
-              dlclose(handle);
-              }
-            }
-          }
+        retval = do_the_dl_thing(directory.c_str(),
+                                 unmangled_name,
+                                 mangled_name);
         closedir(dir);
         }
       }
+    }
+  else
+    {
+    retval = do_the_dl_thing(nullptr,
+                             unmangled_name,
+                             mangled_name);
     }
   return retval;
   }
@@ -11619,7 +11012,8 @@ __gg__function_handle_from_cobpath( char *unmangled_name, char *mangled_name)
 
   // We search for a function.  We check first for the unmangled name, and then
   // the mangled name.  We do this first for the executable, then for .so
-  // files in COBPATH, and then for files in LD_LIBRARY_PATH
+  // files in GCOBOL_LIBRARY_PATH, and then we allow dlopen to use its default
+  // behavior.
 
   static void *handle_executable = NULL;
   if( !handle_executable )
@@ -11638,8 +11032,12 @@ __gg__function_handle_from_cobpath( char *unmangled_name, char *mangled_name)
     }
   if( !retval )
     {
-    const char *LD_LIBRARY_PATH = getenv("LD_LIBRARY_PATH");
-    retval = find_in_dirs(LD_LIBRARY_PATH, unmangled_name, mangled_name);
+    const char *COBPATH = getenv("LD_LIBRARY_PATH");
+    retval = find_in_dirs(COBPATH, unmangled_name, mangled_name);
+    }
+  if( !retval )
+    {
+    retval = find_in_dirs(nullptr, unmangled_name, mangled_name);
     }
 
   return retval;
@@ -12249,6 +11647,12 @@ __gg__module_name_pop()
     __gg__abort("__gg__module_name_pop(): module_name_stack is empty");
     }
   module_name_stack.pop_back();
+  }
+
+const std::vector<std::string> &
+__gg__get_module_names()
+  {
+  return module_name_stack;
   }
 
 extern "C"
@@ -13072,13 +12476,12 @@ __gg__show_int128(__int128 val)
   }
 
 extern "C"
-void
-__gg__compare_string_all(int            *result,
-                   const unsigned char  *left,
-                         size_t          length_left,
-                         int             stride,
-                   const unsigned char  *right,
-                         size_t          length_right)
+int
+__gg__compare_string_all(const unsigned char  *left,
+                               size_t          length_left,
+                               int             stride,
+                         const unsigned char  *right,
+                               size_t          length_right)
   {
   // "all" in the name is in the confusing COBOL sense, as in VALUE ALL "A".
 
@@ -13090,7 +12493,7 @@ __gg__compare_string_all(int            *result,
      and so on.  So, for now if the stride is one, we use the display
      alphabet. */
 
-  *result = 0;
+  int result = 0;
   size_t index = 0;
   if( stride == 1 )
     {
@@ -13101,7 +12504,7 @@ __gg__compare_string_all(int            *result,
 
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         break;
         }
       index += 1;
@@ -13118,7 +12521,7 @@ __gg__compare_string_all(int            *result,
                                                + (index % length_right) * 2);
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         break;
         }
       index += 1;
@@ -13135,27 +12538,27 @@ __gg__compare_string_all(int            *result,
                                                + (index % length_right) * 4);
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         break;
         }
       index += 1;
       }
     }
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_string_1( int            *result,
-                  const unsigned char  *left,
-                        size_t          length_left,
-                  const unsigned char  *right,
-                        size_t          length_right,
-                  const unsigned char  *char_space)
+int
+__gg__compare_string_1( const unsigned char  *left,
+                              size_t          length_left,
+                        const unsigned char  *right,
+                              size_t          length_right,
+                        const unsigned char  *char_space)
   {
   // This is the the routine that will probably do all of the real-world work,
   // the following routines not withstanding.  It does single-byte comparisons
   // through the collation table.
-  *result = 0;
+  int result = 0;
 
   size_t length = std::min(length_left, length_right);
   size_t index = 0;
@@ -13165,19 +12568,19 @@ __gg__compare_string_1( int            *result,
     unsigned char ch_r = collated(right[index]);
     if( ch_l != ch_r )
       {
-      *result =  ch_l < ch_r ? -1 : +1 ;
+      result =  ch_l < ch_r ? -1 : +1 ;
       goto done;
       }
     index += 1;
     }
-  if( *result == 0 )
+  if( result == 0 )
     {
     while( index < length_left )
       {
       unsigned char ch_l = collated(left[index]);
       if( ch_l != *char_space )
         {
-        *result =  ch_l < *char_space ? -1 : +1 ;
+        result =  ch_l < *char_space ? -1 : +1 ;
         goto done;
         }
       index += 1;
@@ -13187,14 +12590,14 @@ __gg__compare_string_1( int            *result,
       unsigned char ch_r = collated(right[index]);
       if( *char_space != ch_r )
         {
-        *result =  *char_space < ch_r ? -1 : +1 ;
+        result =  *char_space < ch_r ? -1 : +1 ;
         goto done;
         }
       index += 1;
       }
     }
   done:
-  return;
+  return result;
   }
 
 #define ASCII_16 "                "
@@ -13211,8 +12614,8 @@ static const unsigned char  ascii_1024[1025] =  ASCII_1024;
 static const unsigned char ebcdic_1024[1025] = EBCDIC_1024;
 
 extern "C"
-void
-__gg__compare_string_1a( int            *result,
+int
+__gg__compare_string_1a(
                    const unsigned char  *left,
                          size_t          length_left,
                    const unsigned char  *right,
@@ -13221,11 +12624,11 @@ __gg__compare_string_1a( int            *result,
   {
   // This is the rarely-seen, but simplest routine of all, comparing
   // single-byte ASCII characters in the same encoding without fear or favor.
-  *result = 0;
+  int result = 0;
 
   size_t length = std::min(length_left, length_right);
-  *result = memcmp(left, right, length);
-  if( *result == 0 )
+  result = memcmp(left, right, length);
+  if( result == 0 )
     {
     if( length < length_left ) // Right is shorter than Left
       {
@@ -13236,8 +12639,8 @@ __gg__compare_string_1a( int            *result,
       while( length_left )
         {
         size_t this_time = std::min(1024UL, length_left);
-        *result = memcmp(left, ascii_1024, this_time);
-        if( *result )
+        result = memcmp(left, ascii_1024, this_time);
+        if( result )
           {
           break;
           }
@@ -13254,8 +12657,8 @@ __gg__compare_string_1a( int            *result,
       while( length_right )
         {
         size_t this_time = std::min(1024UL, length_right);
-        *result = memcmp(ascii_1024, right, this_time);
-        if( *result )
+        result = memcmp(ascii_1024, right, this_time);
+        if( result )
           {
           break;
           }
@@ -13264,12 +12667,12 @@ __gg__compare_string_1a( int            *result,
         }
       }
     }
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_string_1e( int            *result,
+int
+__gg__compare_string_1e(
                    const unsigned char  *left,
                          size_t          length_left,
                    const unsigned char  *right,
@@ -13278,11 +12681,11 @@ __gg__compare_string_1e( int            *result,
   {
   // This is the rarely-seen, but simplest routine of all, comparing
   // single-byte EBCDIC characters in the same encoding without fear or favor.
-  *result = 0;
+  int result = 0;
 
   size_t length = std::min(length_left, length_right);
-  *result = memcmp(left, right, length);
-  if( *result == 0 )
+  result = memcmp(left, right, length);
+  if( result == 0 )
     {
     if( length < length_left ) // Right is shorter than Left
       {
@@ -13293,8 +12696,8 @@ __gg__compare_string_1e( int            *result,
       while( length_left )
         {
         size_t this_time = std::min(1024UL, length_left);
-        *result = memcmp(left, ebcdic_1024, this_time);
-        if( *result )
+        result = memcmp(left, ebcdic_1024, this_time);
+        if( result )
           {
           break;
           }
@@ -13311,8 +12714,8 @@ __gg__compare_string_1e( int            *result,
       while( length_right )
         {
         size_t this_time = std::min(1024UL, length_right);
-        *result = memcmp(ebcdic_1024, right, this_time);
-        if( *result )
+        result = memcmp(ebcdic_1024, right, this_time);
+        if( result )
           {
           break;
           }
@@ -13321,12 +12724,12 @@ __gg__compare_string_1e( int            *result,
         }
       }
     }
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_string_2( int            *result,
+int
+__gg__compare_string_2(
                    const unsigned char  *left,
                          size_t          length_left,
                    const unsigned char  *right,
@@ -13340,7 +12743,7 @@ __gg__compare_string_2( int            *result,
 
   bool is_little_endian = *char_space != 0;
 
-  *result = 0;
+  int result = 0;
 
   size_t length = std::min(length_left, length_right);
   size_t index = 0;
@@ -13366,7 +12769,7 @@ __gg__compare_string_2( int            *result,
     uint32_t ch_r = collated(index_r);
     if( ch_l != ch_r )
       {
-      *result =  ch_l < ch_r ? -1 : +1 ;
+      result =  ch_l < ch_r ? -1 : +1 ;
       goto done;
       }
     index += 2;
@@ -13386,7 +12789,7 @@ __gg__compare_string_2( int            *result,
     uint32_t ch_l = collated(index_l);
     if( ch_l != ascii_space )
       {
-      *result =  ch_l < ascii_space ? -1 : +1 ;
+      result =  ch_l < ascii_space ? -1 : +1 ;
       goto done;
       }
     index += 2;
@@ -13406,18 +12809,18 @@ __gg__compare_string_2( int            *result,
     uint32_t ch_r = collated(index_r);
     if( ascii_space != ch_r )
       {
-      *result =  ascii_space < ch_r ? -1 : +1 ;
+      result =  ascii_space < ch_r ? -1 : +1 ;
       goto done;
       }
     index += 2;
     }
   done:
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_string_2a( int            *result,
+int
+__gg__compare_string_2a(
                    const unsigned char  *left,
                          size_t          length_left,
                    const unsigned char  *right,
@@ -13425,7 +12828,7 @@ __gg__compare_string_2a( int            *result,
                    const char           *char_space)
   {
   // This compares two-byte character strings.
-  *result = 0;
+  int result = 0;
 
   length_left/=2;
   length_left*=2;
@@ -13455,7 +12858,7 @@ __gg__compare_string_2a( int            *result,
       ch_r = right[index+1];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       // And then compare the low bytes
@@ -13463,7 +12866,7 @@ __gg__compare_string_2a( int            *result,
       ch_r = right[index];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       index += stride;
@@ -13477,13 +12880,13 @@ __gg__compare_string_2a( int            *result,
       ch_l = left[index+1];
       if( ch_l != char_space[1] )
         {
-        *result =  ch_l < char_space[1] ? -1 : +1 ;
+        result =  ch_l < char_space[1] ? -1 : +1 ;
         goto done;
         }
       ch_l = left[index];
       if( ch_l != char_space[0] )
         {
-        *result =  ch_l < char_space[0] ? -1 : +1 ;
+        result =  ch_l < char_space[0] ? -1 : +1 ;
         goto done;
         }
       index += stride;
@@ -13494,13 +12897,13 @@ __gg__compare_string_2a( int            *result,
       ch_r = right[index+1];
       if( char_space[1] != ch_r )
         {
-        *result =  char_space[1] < ch_r ? -1 : +1 ;
+        result =  char_space[1] < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_r = right[index];
       if( char_space[0] != ch_r )
         {
-        *result =  char_space[0] < ch_r ? -1 : +1 ;
+        result =  char_space[0] < ch_r ? -1 : +1 ;
         goto done;
         }
       index += stride;
@@ -13518,7 +12921,7 @@ __gg__compare_string_2a( int            *result,
       ch_r = right[index];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       index += 1;
@@ -13531,13 +12934,13 @@ __gg__compare_string_2a( int            *result,
       ch_l = left[index++];
       if( ch_l != char_space[0] )
         {
-        *result =  ch_l < char_space[0] ? -1 : +1 ;
+        result =  ch_l < char_space[0] ? -1 : +1 ;
         goto done;
         }
       ch_l = left[index++];
       if( ch_l != char_space[1] )
         {
-        *result =  ch_l < char_space[1] ? -1 : +1 ;
+        result =  ch_l < char_space[1] ? -1 : +1 ;
         goto done;
         }
       }
@@ -13547,24 +12950,24 @@ __gg__compare_string_2a( int            *result,
       ch_r = right[index++];
       if( char_space[0] != ch_r )
         {
-        *result =  char_space[0] < ch_r ? -1 : +1 ;
+        result =  char_space[0] < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_r = right[index++];
       if( char_space[1] != ch_r )
         {
-        *result =  char_space[1] < ch_r ? -1 : +1 ;
+        result =  char_space[1] < ch_r ? -1 : +1 ;
         goto done;
         }
       }
     }
   done:
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_string_4( int            *result,
+int
+__gg__compare_string_4(
                    const unsigned char  *left,
                          size_t          length_left,
                    const unsigned char  *right,
@@ -13578,7 +12981,7 @@ __gg__compare_string_4( int            *result,
 
   bool is_little_endian = *char_space != 0;
 
-  *result = 0;
+  int result = 0;
 
   size_t length = std::min(length_left, length_right);
   size_t index = 0;
@@ -13616,7 +13019,7 @@ __gg__compare_string_4( int            *result,
     uint32_t ch_r = collated(index_r);
     if( ch_l != ch_r )
       {
-      *result =  ch_l < ch_r ? -1 : +1 ;
+      result =  ch_l < ch_r ? -1 : +1 ;
       goto done;
       }
     index += 2;
@@ -13642,7 +13045,7 @@ __gg__compare_string_4( int            *result,
     uint32_t ch_l = collated(index_l);
     if( ch_l != ascii_space )
       {
-      *result =  ch_l < ascii_space ? -1 : +1 ;
+      result =  ch_l < ascii_space ? -1 : +1 ;
       goto done;
       }
     index += 2;
@@ -13668,18 +13071,18 @@ __gg__compare_string_4( int            *result,
     uint32_t ch_r = collated(index_r);
     if( ascii_space != ch_r )
       {
-      *result =  ascii_space < ch_r ? -1 : +1 ;
+      result =  ascii_space < ch_r ? -1 : +1 ;
       goto done;
       }
     index += 2;
     }
   done:
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_string_4a( int            *result,
+int
+__gg__compare_string_4a(
                    const unsigned char  *left,
                          size_t          length_left,
                    const unsigned char  *right,
@@ -13687,7 +13090,7 @@ __gg__compare_string_4a( int            *result,
                    const char           *char_space)
   {
   // This compares four-byte character strings.
-  *result = 0;
+  int result = 0;
 
   length_left/=4;
   length_left*=4;
@@ -13717,21 +13120,21 @@ __gg__compare_string_4a( int            *result,
       ch_r = right[index+3];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_l =  left[index+2];
       ch_r = right[index+2];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_l =  left[index+1];
       ch_r = right[index+1];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       // And then compare the low bytes
@@ -13739,7 +13142,7 @@ __gg__compare_string_4a( int            *result,
       ch_r = right[index];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       index += stride;
@@ -13753,25 +13156,25 @@ __gg__compare_string_4a( int            *result,
       ch_l = left[index+3];
       if( ch_l != char_space[3] )
         {
-        *result =  ch_l < char_space[3] ? -1 : +1 ;
+        result =  ch_l < char_space[3] ? -1 : +1 ;
         goto done;
         }
       ch_l = left[index+2];
       if( ch_l != char_space[2] )
         {
-        *result =  ch_l < char_space[2] ? -1 : +1 ;
+        result =  ch_l < char_space[2] ? -1 : +1 ;
         goto done;
         }
       ch_l = left[index+1];
       if( ch_l != char_space[1] )
         {
-        *result =  ch_l < char_space[1] ? -1 : +1 ;
+        result =  ch_l < char_space[1] ? -1 : +1 ;
         goto done;
         }
       ch_l = left[index];
       if( ch_l != char_space[0] )
         {
-        *result =  ch_l < char_space[0] ? -1 : +1 ;
+        result =  ch_l < char_space[0] ? -1 : +1 ;
         goto done;
         }
       index += stride;
@@ -13782,25 +13185,25 @@ __gg__compare_string_4a( int            *result,
       ch_r = right[index+3];
       if( char_space[3] != ch_r )
         {
-        *result =  char_space[1] < ch_r ? -1 : +1 ;
+        result =  char_space[1] < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_r = right[index+2];
       if( char_space[2] != ch_r )
         {
-        *result =  char_space[1] < ch_r ? -1 : +1 ;
+        result =  char_space[1] < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_r = right[index+1];
       if( char_space[1] != ch_r )
         {
-        *result =  char_space[1] < ch_r ? -1 : +1 ;
+        result =  char_space[1] < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_r = right[index];
       if( char_space[0] != ch_r )
         {
-        *result =  char_space[0] < ch_r ? -1 : +1 ;
+        result =  char_space[0] < ch_r ? -1 : +1 ;
         goto done;
         }
       index += stride;
@@ -13818,7 +13221,7 @@ __gg__compare_string_4a( int            *result,
       ch_r = right[index];
       if( ch_l != ch_r )
         {
-        *result =  ch_l < ch_r ? -1 : +1 ;
+        result =  ch_l < ch_r ? -1 : +1 ;
         goto done;
         }
       index += 1;
@@ -13831,23 +13234,23 @@ __gg__compare_string_4a( int            *result,
       ch_l = left[index++];
       if( ch_l != char_space[0] )
         {
-        *result =  ch_l < char_space[0] ? -1 : +1 ;
+        result =  ch_l < char_space[0] ? -1 : +1 ;
         goto done;
         }
       ch_l = left[index++];
       if( ch_l != char_space[1] )
         {
-        *result =  ch_l < char_space[1] ? -1 : +1 ;
+        result =  ch_l < char_space[1] ? -1 : +1 ;
         goto done;
         }
       if( ch_l != char_space[2] )
         {
-        *result =  ch_l < char_space[2] ? -1 : +1 ;
+        result =  ch_l < char_space[2] ? -1 : +1 ;
         goto done;
         }
       if( ch_l != char_space[3] )
         {
-        *result =  ch_l < char_space[3] ? -1 : +1 ;
+        result =  ch_l < char_space[3] ? -1 : +1 ;
         goto done;
         }
       }
@@ -13857,45 +13260,45 @@ __gg__compare_string_4a( int            *result,
       ch_r = right[index++];
       if( char_space[0] != ch_r )
         {
-        *result =  char_space[0] < ch_r ? -1 : +1 ;
+        result =  char_space[0] < ch_r ? -1 : +1 ;
         goto done;
         }
       ch_r = right[index];
       if( char_space[1] != ch_r )
         {
-        *result =  char_space[1] < ch_r ? -1 : +1 ;
+        result =  char_space[1] < ch_r ? -1 : +1 ;
         goto done;
         }
       if( char_space[2] != ch_r )
         {
-        *result =  char_space[2] < ch_r ? -1 : +1 ;
+        result =  char_space[2] < ch_r ? -1 : +1 ;
         goto done;
         }
       if( char_space[3] != ch_r )
         {
-        *result =  char_space[3] < ch_r ? -1 : +1 ;
+        result =  char_space[3] < ch_r ? -1 : +1 ;
         goto done;
         }
       index += stride;
       }
     }
   done:
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg_compare_string_different(int            *result,
-                        const unsigned char  *left,
-                              size_t          length_left,
-                              cbl_encoding_t  encoding_left,
-                        const unsigned char  *right,
-                              size_t          length_right,
-                              cbl_encoding_t  encoding_right)
+int
+__gg_compare_string_different(const unsigned char  *left,
+                                    size_t          length_left,
+                                    cbl_encoding_t  encoding_left,
+                              const unsigned char  *right,
+                                    size_t          length_right,
+                                    cbl_encoding_t  encoding_right)
   {
   /*  This routine converts the right string to the left encoding, and then
       compares the results.  In the case where the left side is the
       __gg__display_encoding, the `collated` table is used. */
+  int result = 0;
   const charmap_t *charmap = __gg__get_charmap(encoding_left);
   int stride = charmap->stride();
   unsigned char ach_space[4];
@@ -13917,49 +13320,46 @@ __gg_compare_string_different(int            *result,
     {
     case 1:
       {
-      __gg__compare_string_1a( result,
-                               left,
-                               length_left,
-                               as_unsigned_chars(converted),
-                               nbytes,
-                               NULL);
+      result = __gg__compare_string_1a(left,
+                                       length_left,
+                                       as_unsigned_chars(converted),
+                                       nbytes,
+                                       NULL);
       break;
       }
 
     case 2:
       {
-      __gg__compare_string_2(result,
-                             left,
-                             length_left,
-                             as_unsigned_chars(converted),
-                             nbytes,
-                             ach_space);
+      result = __gg__compare_string_2( left,
+                                       length_left,
+                                       as_unsigned_chars(converted),
+                                       nbytes,
+                                       ach_space);
       break;
       }
 
     case 4:
       {
-      __gg__compare_string_4(result,
-                             left,
-                             length_left,
-                             as_unsigned_chars(converted),
-                             nbytes,
-                             ach_space);
+      result = __gg__compare_string_4( left,
+                                       length_left,
+                                       as_unsigned_chars(converted),
+                                       nbytes,
+                                       ach_space);
       break;
       }
     }
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_numeric_all(int *result,
-                          __int128 value,
+int
+__gg__compare_numeric_all(__int128 value,
                           size_t digits,
                           const unsigned char *string,
                           size_t length,
                           cbl_encoding_t encoding )
   {
+  int result = 0;
   char ach[128];
   unsigned char *pach = as_unsigned_chars(ach);
   if( digits == 0 )
@@ -13991,7 +13391,6 @@ __gg__compare_numeric_all(int *result,
                                             ach,
                                             digits,
                                             &nbytes);
-  *result = 0;
   for(size_t i=0; i<digits; i++)
     {
     cbl_char_t chl = charmap->getch(converted, i);
@@ -14001,27 +13400,27 @@ __gg__compare_numeric_all(int *result,
     chr = collated(chr);
     if( chl > chr )
       {
-      *result = 1;
+      result = 1;
       break;
       }
     else if( chl < chr )
       {
-      *result = -1;
+      result = -1;
       break;
       }
     }
-  return;
+  return result;
   }
 
 extern "C"
-void
-__gg__compare_binary_to_string( int *result,
-                                __int128 value,
+int
+__gg__compare_binary_to_string( __int128 value,
                                 size_t digits,
                                 char *right,
                                 size_t length,
                                 cbl_encoding_t encoding)
   {
+  int result = 0;
   char ach[128];
   unsigned char *pach = as_unsigned_chars(ach);
   if( digits == 0 )
@@ -14064,7 +13463,7 @@ __gg__compare_binary_to_string( int *result,
   switch( charmap->stride() )
     {
     case 1:
-      __gg__compare_string_1(result,
+      result = __gg__compare_string_1(
                              as_unsigned_chars(converted),
                              nbytes,
                              as_unsigned_chars(right),
@@ -14072,7 +13471,7 @@ __gg__compare_binary_to_string( int *result,
                              ach_space);
       break;
     case 2:
-      __gg__compare_string_2(result,
+      result = __gg__compare_string_2(
                              as_unsigned_chars(converted),
                              nbytes,
                              as_unsigned_chars(right),
@@ -14080,7 +13479,7 @@ __gg__compare_binary_to_string( int *result,
                              ach_space);
       break;
     case 4:
-      __gg__compare_string_4(result,
+      result = __gg__compare_string_4(
                              as_unsigned_chars(converted),
                              nbytes,
                              as_unsigned_chars(right),
@@ -14088,7 +13487,7 @@ __gg__compare_binary_to_string( int *result,
                              ach_space);
       break;
     }
-  return;
+  return result;
   }
 
 extern "C"
@@ -14161,3 +13560,108 @@ __gg__prohibited(const cblc_field_t *field, __int128 value)
     }
   return retval;
   }
+
+struct move_stash_slot
+  {
+  unsigned char *data;
+  size_t capacity;
+
+  move_stash_slot()
+    : data(NULL),
+      capacity(0)
+    {
+    }
+  };
+
+struct move_stash_pool
+  {
+  std::vector<move_stash_slot> slots;
+  size_t depth;
+
+  move_stash_pool()
+    : depth(0)
+    {
+    }
+
+  ~move_stash_pool()
+    {
+    for( move_stash_slot &slot : slots )
+      {
+      std::free(slot.data);
+      }
+    }
+  };
+
+static thread_local move_stash_pool move_stashes;
+
+static size_t
+next_stash_capacity(size_t old_capacity, size_t required)
+  {
+  size_t capacity = old_capacity ? old_capacity : 1024;
+
+  while( capacity < required )
+    {
+    if( capacity > std::numeric_limits<size_t>::max() / 2 )
+      {
+      capacity = required;
+      break;
+      }
+
+    capacity *= 2;
+    }
+
+  return capacity;
+  }
+
+extern "C" unsigned char *
+__gg__move_stash_acquire(size_t size)
+  {
+  // Return a non-null pointer even for a zero-byte request.
+  size_t required = size ? size : 1;
+  size_t slot_number = move_stashes.depth++;
+
+  if( slot_number == move_stashes.slots.size() )
+    {
+    move_stashes.slots.emplace_back();
+    }
+
+  move_stash_slot &slot = move_stashes.slots[slot_number];
+
+  if( slot.capacity < required )
+    {
+    size_t new_capacity =
+                       next_stash_capacity(slot.capacity, required);
+    void *new_data = std::realloc(slot.data, new_capacity);
+
+    if( !new_data )
+      {
+      std::abort();
+      }
+
+    slot.data = static_cast<unsigned char *>(new_data);
+    slot.capacity = new_capacity;
+    }
+
+  return slot.data;
+  }
+
+extern "C" void
+__gg__move_stash_release(const unsigned char *stash)
+  {
+  if( move_stashes.depth == 0 )
+    {
+    std::abort();
+    }
+
+  const move_stash_slot &slot =
+                    move_stashes.slots[move_stashes.depth-1];
+
+  // This also verifies that acquisition and release remain LIFO.
+  if( slot.data != stash )
+    {
+    std::abort();
+    }
+
+  move_stashes.depth -= 1;
+  }
+

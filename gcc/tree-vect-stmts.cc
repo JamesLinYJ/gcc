@@ -2034,20 +2034,18 @@ vector_vector_composition_type (tree vtype, poly_uint64 nelts, tree *ptype,
 }
 
 /* Check if the load permutation of NODE only refers to a consecutive
-   subset of the group indices where GROUP_SIZE is the size of the
-   dataref's group.  We also assert that the length of the permutation
-   divides the group size and is a power of two.
+   subset of the group indices.  We also require the length of the
+   permutation to be a power of two.
    Such load permutations can be elided in strided access schemes as
    we can "jump over" the gap they leave.  */
 
-bool
-has_consecutive_load_permutation (slp_tree node, unsigned group_size)
+static bool
+has_consecutive_load_permutation (slp_tree node)
 {
   load_permutation_t perm = SLP_TREE_LOAD_PERMUTATION (node);
   if (!perm.exists ()
       || perm.length () <= 1
-      || !pow2p_hwi (perm.length ())
-      || group_size % perm.length ())
+      || !pow2p_hwi (perm.length ()))
     return false;
 
   return vect_load_perm_consecutive_p (node);
@@ -2159,7 +2157,7 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
       /* If the load permutation is consecutive we can reduce the group to
 	 the elements the permutation accesses.  Then we release the
 	 permutation.  */
-      if (has_consecutive_load_permutation (slp_node, group_size))
+      if (has_consecutive_load_permutation (slp_node))
 	{
 	  ls->subchain_p = true;
 	  group_size = SLP_TREE_LANES (slp_node);
@@ -5160,7 +5158,8 @@ vect_create_vectorized_demotion_stmts (vec_info *vinfo, vec<tree> *vec_oprnds,
 /* Create vectorized promotion statements for vector operands from VEC_OPRNDS0
    and VEC_OPRNDS1, for a binary operation associated with scalar statement
    STMT_INFO.  For multi-step conversions store the resulting vectors and
-   call the function recursively.  */
+   call the function recursively.  When NUM_VECTORS is not -1U then only
+   NUM_VECTORS will be produced.  */
 
 static void
 vect_create_vectorized_promotion_stmts (vec_info *vinfo,
@@ -5169,14 +5168,16 @@ vect_create_vectorized_promotion_stmts (vec_info *vinfo,
 					stmt_vec_info stmt_info, tree vec_dest,
 					gimple_stmt_iterator *gsi,
 					code_helper ch1,
-					code_helper ch2, int op_type)
+					code_helper ch2, int op_type,
+					unsigned num_vectors)
 {
   int i;
   tree vop0, vop1, new_tmp1, new_tmp2;
   gimple *new_stmt1, *new_stmt2;
   vec<tree> vec_tmp = vNULL;
 
-  vec_tmp.create (vec_oprnds0->length () * 2);
+  vec_tmp.create (num_vectors != -1U
+		  ? num_vectors : 2 * vec_oprnds0->length ());
   FOR_EACH_VEC_ELT (*vec_oprnds0, i, vop0)
     {
       if (op_type == binary_op)
@@ -5188,23 +5189,20 @@ vect_create_vectorized_promotion_stmts (vec_info *vinfo,
       new_stmt1 = vect_gen_widened_results_half (vinfo, ch1, vop0, vop1,
 						 op_type, vec_dest, gsi,
 						 stmt_info);
-      new_stmt2 = vect_gen_widened_results_half (vinfo, ch2, vop0, vop1,
-						 op_type, vec_dest, gsi,
-						 stmt_info);
-      if (is_gimple_call (new_stmt1))
+      new_tmp1 = gimple_get_lhs (new_stmt1);
+      vec_tmp.quick_push (new_tmp1);
+
+      if (vec_tmp.space (1))
 	{
-	  new_tmp1 = gimple_call_lhs (new_stmt1);
-	  new_tmp2 = gimple_call_lhs (new_stmt2);
-	}
-      else
-	{
-	  new_tmp1 = gimple_assign_lhs (new_stmt1);
-	  new_tmp2 = gimple_assign_lhs (new_stmt2);
+	  new_stmt2 = vect_gen_widened_results_half (vinfo, ch2, vop0, vop1,
+						     op_type, vec_dest, gsi,
+						     stmt_info);
+	  new_tmp2 = gimple_get_lhs (new_stmt2);
+	  vec_tmp.quick_push (new_tmp2);
 	}
 
-      /* Store the results for the next step.  */
-      vec_tmp.quick_push (new_tmp1);
-      vec_tmp.quick_push (new_tmp2);
+      if (!vec_tmp.space (1))
+	break;
     }
 
   vec_oprnds0->release ();
@@ -5391,6 +5389,17 @@ vectorizable_conversion (vec_info *vinfo,
       return false;
     }
 
+  /* _BitInt values are not sign-/zero-extended to mode precision.  */
+  if (!VECTOR_BOOLEAN_TYPE_P (vectype_out)
+      && TREE_CODE (rhs_type) == BITINT_TYPE
+      && !type_has_mode_precision_p (rhs_type))
+    {
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			 "type conversion from _BitInt unsupported\n");
+      return false;
+    }
+
   if (op_type == binary_op)
     {
       gcc_assert (code == WIDEN_MULT_EXPR
@@ -5475,7 +5484,14 @@ vectorizable_conversion (vec_info *vinfo,
 	{
 	  gcc_assert (converts.length () <= 2);
 	  if (converts.length () == 1)
-	    code1 = converts[0].second;
+	    {
+	      code1 = converts[0].second;
+	      if (CONVERT_EXPR_CODE_P (code)
+		  && tree_nop_conversion_p (TREE_TYPE (vectype_out),
+					    TREE_TYPE (vectype_in)))
+		/* NOP conversions are handled by vectorizable_assignment.  */
+		return false;
+	    }
 	  else
 	    {
 	      cvt_type = NULL_TREE;
@@ -5753,6 +5769,7 @@ vectorizable_conversion (vec_info *vinfo,
 					    widen_or_narrow_float_p
 					    ? vectype_out : cvt_type);
 
+  unsigned num_vectors = vect_get_num_copies (vinfo, slp_node);
   switch (modifier)
     {
     case NONE:
@@ -5836,10 +5853,16 @@ vectorizable_conversion (vec_info *vinfo,
 					     stmt_info, this_dest, gsi, c1,
 					     op_type);
 	  else
+	    /* ???  For constant/external inputs we can end up with
+	       excess lanes.  When the number of inputs already match
+	       the number of required outputs request half of the
+	       lanes (gcc.dg/vect/O3-vect-pr32243.c).  Low coverage
+	       makes this likely incomplete.  */
 	    vect_create_vectorized_promotion_stmts (vinfo, &vec_oprnds0,
 						    &vec_oprnds1, stmt_info,
 						    this_dest, gsi,
-						    c1, c2, op_type);
+						    c1, c2, op_type,
+						    i == 0 ? num_vectors : -1u);
 	}
 
       FOR_EACH_VEC_ELT (vec_oprnds0, i, vop0)
@@ -6074,10 +6097,16 @@ vectorizable_assignment (vec_info *vinfo,
   /* Arguments are ready. create the new vector stmt.  */
   FOR_EACH_VEC_ELT (vec_oprnds, i, vop)
     {
-      if (CONVERT_EXPR_CODE_P (code)
-	  || code == VIEW_CONVERT_EXPR)
-	vop = build1 (VIEW_CONVERT_EXPR, vectype, vop);
-      gassign *new_stmt = gimple_build_assign (vec_dest, vop);
+      gassign *new_stmt;
+      if (code == PAREN_EXPR)
+	new_stmt = gimple_build_assign (vec_dest, PAREN_EXPR, vop);
+      else
+	{
+	  if (CONVERT_EXPR_CODE_P (code)
+	      || code == VIEW_CONVERT_EXPR)
+	    vop = build1 (VIEW_CONVERT_EXPR, vectype, vop);
+	  new_stmt = gimple_build_assign (vec_dest, vop);
+	}
       new_temp = make_ssa_name (vec_dest, new_stmt);
       gimple_assign_set_lhs (new_stmt, new_temp);
       vect_finish_stmt_generation (vinfo, stmt_info, new_stmt, gsi);
@@ -12438,6 +12467,13 @@ vectorizable_comparison_1 (vec_info *vinfo, tree vectype,
       && (VECTOR_BOOLEAN_TYPE_P (vectype1) ^ VECTOR_BOOLEAN_TYPE_P (vectype2)))
     return false;
 
+  /* We cannot compare non-mode precision _BitInt types.  Unlike bool
+     or bit-precision INTEGER_TYPE the padding bit values are target
+     dependent and possibly undefined.  */
+  if (TREE_CODE (TREE_TYPE (rhs1)) == BITINT_TYPE
+      && !type_has_mode_precision_p (TREE_TYPE (rhs1)))
+    return false;
+
   /* Boolean values may have another representation in vectors
      and therefore we prefer bit operations over comparison for
      them (which also works for scalar masks).  We store opcodes
@@ -14476,16 +14512,11 @@ vect_gen_while_not (gimple_seq *seq, tree mask_type, tree start_index,
 
    - Set *STMT_VECTYPE_OUT to:
      - NULL_TREE if the statement doesn't need to be vectorized;
-     - the equivalent of STMT_VINFO_VECTYPE otherwise.
-
-   - Set *NUNITS_VECTYPE_OUT to the vector type that contains the maximum
-     number of units needed to vectorize STMT_INFO, or NULL_TREE if the
-     statement does not help to determine the overall number of units.  */
+     - the equivalent of STMT_VINFO_VECTYPE otherwise.  */
 
 opt_result
 vect_get_vector_types_for_stmt (vec_info *vinfo, stmt_vec_info stmt_info,
 				tree *stmt_vectype_out,
-				tree *nunits_vectype_out,
 				unsigned int group_size)
 {
   gimple *stmt = stmt_info->stmt;
@@ -14500,7 +14531,6 @@ vect_get_vector_types_for_stmt (vec_info *vinfo, stmt_vec_info stmt_info,
     group_size = 0;
 
   *stmt_vectype_out = NULL_TREE;
-  *nunits_vectype_out = NULL_TREE;
 
   if (gimple_get_lhs (stmt) == NULL_TREE
       /* Allow vector conditionals through here.  */
@@ -14588,50 +14618,6 @@ vect_get_vector_types_for_stmt (vec_info *vinfo, stmt_vec_info stmt_info,
 				   stmt);
 
   *stmt_vectype_out = vectype;
-
-  /* Don't try to compute scalar types if the stmt produces a boolean
-     vector; use the existing vector type instead.  */
-  tree nunits_vectype = vectype;
-  if (!VECTOR_BOOLEAN_TYPE_P (vectype))
-    {
-      /* The number of units is set according to the smallest scalar
-	 type (or the largest vector size, but we only support one
-	 vector size per vectorization).  */
-      scalar_type = vect_get_smallest_scalar_type (stmt_info,
-						   TREE_TYPE (vectype));
-      if (!types_compatible_p (scalar_type, TREE_TYPE (vectype)))
-	{
-	  if (dump_enabled_p ())
-	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "get vectype for smallest scalar type: %T\n",
-			     scalar_type);
-	  nunits_vectype = get_vectype_for_scalar_type (vinfo, scalar_type,
-							group_size);
-	  if (!nunits_vectype)
-	    return opt_result::failure_at
-	      (stmt, "not vectorized: unsupported data-type %T\n",
-	       scalar_type);
-	  if (dump_enabled_p ())
-	    dump_printf_loc (MSG_NOTE, vect_location, "nunits vectype: %T\n",
-			     nunits_vectype);
-	}
-    }
-
-  if (!multiple_p (TYPE_VECTOR_SUBPARTS (nunits_vectype),
-		   TYPE_VECTOR_SUBPARTS (*stmt_vectype_out)))
-    return opt_result::failure_at (stmt,
-				   "Not vectorized: Incompatible number "
-				   "of vector subparts between %T and %T\n",
-				   nunits_vectype, *stmt_vectype_out);
-
-  if (dump_enabled_p ())
-    {
-      dump_printf_loc (MSG_NOTE, vect_location, "nunits = ");
-      dump_dec (MSG_NOTE, TYPE_VECTOR_SUBPARTS (nunits_vectype));
-      dump_printf (MSG_NOTE, "\n");
-    }
-
-  *nunits_vectype_out = nunits_vectype;
   return opt_result::success ();
 }
 
