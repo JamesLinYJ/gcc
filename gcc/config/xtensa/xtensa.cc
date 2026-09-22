@@ -2168,7 +2168,6 @@ xtensa_expand_call (int callop, rtx *operands)
   rtx_insn *call_insn;
   rtx addr = XEXP (operands[callop], 0);
   rtx initial_fdpic_reg = NULL_RTX;
-  bool fdpic_call = false;
 
   if (TARGET_FDPIC)
     initial_fdpic_reg =
@@ -2190,7 +2189,6 @@ xtensa_expand_call (int callop, rtx *operands)
       emit_move_insn (gen_rtx_REG (Pmode, XTENSA_FDPIC_REGNUM),
 		      gen_rtx_MEM (Pmode, plus_constant (Pmode, desc, 4)));
       XEXP (operands[callop], 0) = addr;
-      fdpic_call = true;
     }
   else if (TARGET_FDPIC && register_operand (addr, Pmode))
     {
@@ -2203,7 +2201,6 @@ xtensa_expand_call (int callop, rtx *operands)
       emit_move_insn (gen_rtx_REG (Pmode, XTENSA_FDPIC_REGNUM),
 		      gen_rtx_MEM (Pmode, plus_constant (Pmode, desc, 4)));
       XEXP (operands[callop], 0) = addr;
-      fdpic_call = true;
     }
   else if (flag_pic && SYMBOL_REF_P (addr)
 	   && (!SYMBOL_REF_LOCAL_P (addr) || SYMBOL_REF_EXTERNAL_P (addr)))
@@ -2228,10 +2225,11 @@ xtensa_expand_call (int callop, rtx *operands)
 
   call_insn = emit_call_insn (call);
 
-  if (fdpic_call)
+  if (TARGET_FDPIC)
     {
-      /* The GOT value loaded into a11 is live at the call site even
-	 though the call pattern itself does not reference it.  */
+      /* Every FDPIC callee consumes A11, including local direct calls that
+	 inherit the caller's GOT instead of loading a descriptor.  Keep that
+	 dependency explicit so a preceding GOT restoration stays live.  */
       rtx fdpic_reg = gen_rtx_REG (Pmode, XTENSA_FDPIC_REGNUM);
       rtx use = gen_rtx_USE (VOIDmode, fdpic_reg);
       CALL_INSN_FUNCTION_USAGE (call_insn) =
