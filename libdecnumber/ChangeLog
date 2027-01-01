@@ -1,3 +1,24 @@
+2026-10-10  Sam James  <sam@gentoo.org>
+
+	PR bootstrap/112422
+	* config.in: Regenerate.
+	* configure: Regenerate.
+	* configure.ac: Drop AC_C_CONST use.
+	Drop unused sizeof checks.
+	Drop off_t search.
+
+2026-10-10  Sam James  <sam@gentoo.org>
+
+	PR bootstrap/112422
+	* config.in: Regenerate.
+	* configure: Regenerate.
+	* configure.ac: Don't check for ctype.h, stddef.h, or stdio.h.
+
+2026-10-09  Sam James  <sam@gentoo.org>
+
+	* configure: Regenerate.
+	* configure.ac: Drop AC_HEADER_STDC.
+
 2026-05-30  Dhruv Chawla  <dhruvc@nvidia.com>
 
 	* decBasic.c (decCanonical): Fix typos.
@@ -809,7 +830,7 @@
 	* decDPD.h: Likewise.
 	* decLibrary.c, decRound.c: Likewise.
 
-Copyright (C) 2005-2026 Free Software Foundation, Inc.
+Copyright (C) 2005-2027 Free Software Foundation, Inc.
 
 Copying and distribution of this file, with or without modification,
 are permitted in any medium without royalty provided the copyright

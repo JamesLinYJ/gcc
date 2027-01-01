@@ -47,8 +47,18 @@ typedef vec<expr_eval_op, va_gc> *expr_eval_ops;
 
 struct GTY(()) condition
 {
-  /* If agg_contents is set, this is the offset from which the used data was
-     loaded.  */
+  /* If agg_contents is set:
+     - When unknown_offset is false, this is the exact bit offset within the
+       aggregate (or pointee if by_ref is set) from which the used data was
+       loaded.
+     - When unknown_offset is true and offset == -1 (which requires
+       agg_contents && by_ref), the condition describes a direct unknown-offset
+       dereference of the pointer parameter itself (*(parm + ?)).
+     - When unknown_offset is true and offset >= 0 (which requires
+       agg_contents), the condition describes a load of a pointer field at
+       known bit offset OFFSET within the parameter (by-ref or by-value per
+       by_ref) followed by an unknown-offset dereference of that loaded pointer
+       (*(field_ptr + ?)).  */
   HOST_WIDE_INT offset;
   /* Type of the access reading the data (or the PARM_DECL SSA_NAME).  */
   tree type;
@@ -61,6 +71,14 @@ struct GTY(()) condition
   /* If agg_contents is set, this differentiates between loads from data
      passed by reference and by value.  */
   unsigned by_ref : 1;
+  /* If by_ref is set, this is set when we cannot prove that the value
+     pointed to is unmodified from the beginning of the function to use.  */
+  unsigned maybe_modified : 1;
+  /* If agg_contents is set, this is set when the dereferenced byte offset is
+     unknown: either offset == -1 for a direct pointer parameter dereference,
+     or offset >= 0 for dereferencing a pointer stored at known bit offset
+     OFFSET in an aggregate parameter.  */
+  unsigned unknown_offset : 1;
   /* A set of sequential operations on the parameter, which can be seen as
      a mathematical function on the parameter.  */
   expr_eval_ops param_ops;
@@ -114,7 +132,7 @@ typedef vec<condition, va_gc> *conditions;
    may lose precision by thinking that predicate may be true even when it
    is not.  */
 
-typedef uint32_t clause_t;
+typedef uint64_t clause_t;
 class ipa_predicate
 {
 public:
@@ -126,8 +144,8 @@ public:
     };
 
   /* Maximal number of conditions predicate can refer to.  This is limited
-     by using clause_t to be 32bit.  */
-  static const int num_conditions = 32;
+     by using clause_t to be 64bit.  */
+  static const int num_conditions = 64;
 
   /* Special condition code we use to represent test that operand is compile
      time constant.  */
@@ -212,11 +230,11 @@ public:
     {
       if (cond)
         return !m_clause[0];
-      if (m_clause[0] == (1 << false_condition))
+      if (m_clause[0] == ((clause_t) 1 << false_condition))
 	{
 	  gcc_checking_assert (!m_clause[1]
-			       && m_clause[0] == 1
-				  << false_condition);
+			       && m_clause[0] == ((clause_t) 1
+						  << false_condition));
 	  return true;
 	}
       return false;
@@ -252,7 +270,9 @@ public:
 				      ipa_fn_summary *,
 				      const vec<int> &,
 				      const vec<HOST_WIDE_INT> &,
-				      clause_t, const ipa_predicate &);
+				      const vec<bool> &,
+				      clause_t, const ipa_predicate &,
+				      class ipa_edge_args * = NULL);
 
   void stream_in (lto_input_block *);
   void stream_out (output_block *);
@@ -264,7 +284,8 @@ private:
   /* Initialize predicate to one testing single condition number COND.  */
   inline void set_to_cond (int cond)
     {
-      m_clause[0] = 1 << cond;
+      gcc_checking_assert (cond >= 0 && cond < num_conditions);
+      m_clause[0] = (clause_t) 1 << cond;
       m_clause[1] = 0;
     }
 

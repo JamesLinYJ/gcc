@@ -2216,6 +2216,8 @@ private:
   bool m_check_dangling_p;
   /* True to run checks early on in the optimization pipeline.  */
   bool m_early_checks_p;
+  /* True to avoid subobject bounds after address identities may be lost.  */
+  bool m_conservative_bounds;
 };
 
 /* Construct the pass.  */
@@ -2227,7 +2229,8 @@ pass_waccess::pass_waccess (gcc::context *ctxt)
     m_bb_uids_set (),
     m_func (),
     m_check_dangling_p (),
-    m_early_checks_p ()
+    m_early_checks_p (),
+    m_conservative_bounds ()
 {
 }
 
@@ -2260,8 +2263,10 @@ pass_waccess::set_pass_param (unsigned int n, bool param)
     m_early_checks_p = param;
   else if (n == 1)
     m_check_dangling_p = param;
+  else if (n == 2)
+    m_conservative_bounds = param;
   else
-    __builtin_unreachable ();
+    gcc_unreachable ();
 }
 
 /* Return true when any checks performed by the pass are enabled.  */
@@ -3626,7 +3631,11 @@ pass_waccess::maybe_check_access_sizes (rdwr_map *rwm, tree fndecl, tree fntype,
 			NULL_TREE, false, NULL_TREE, false);
       access_ref* const pobj = (access.second.mode == access_write_only
 				? &data.dst : &data.src);
-      tree objsize = compute_objsize (ptr, stmt, 1, pobj, &m_ptr_qry);
+      /* Late optimization may merge equal addresses with different
+	 subobject identities.  Do not use those identities as bounds when
+	 this pass instance requests conservative checks.  */
+      const int ostype = m_conservative_bounds ? 0 : 1;
+      tree objsize = compute_objsize (ptr, stmt, ostype, pobj, &m_ptr_qry);
 
       /* The size of the destination or source object.  */
       tree dstsize = NULL_TREE, srcsize = NULL_TREE;
@@ -4398,12 +4407,12 @@ pass_waccess::check_pointer_uses (gimple *stmt, tree ptr,
 	      continue;
 	    }
 
-	  if (is_gimple_assign (use_stmt))
+	  if (gassign *use_assign = dyn_cast<gassign *> (use_stmt))
 	    {
-	      tree lhs = gimple_assign_lhs (use_stmt);
+	      tree lhs = gimple_assign_lhs (use_assign);
 	      if (TREE_CODE (lhs) == SSA_NAME)
 		{
-		  tree_code rhs_code = gimple_assign_rhs_code (use_stmt);
+		  tree_code rhs_code = gimple_assign_rhs_code (use_assign);
 		  if (rhs_code == POINTER_PLUS_EXPR || rhs_code == SSA_NAME)
 		    pointers.safe_push (lhs);
 		}
@@ -4479,6 +4488,7 @@ pass_waccess::check_call (gcall *stmt)
 void
 pass_waccess::check_stmt (gimple *stmt)
 {
+  gassign *assign = dyn_cast<gassign *> (stmt);
   if (m_check_dangling_p
       && gimple_clobber_p (stmt, CLOBBER_STORAGE_END))
     {
@@ -4488,17 +4498,17 @@ pass_waccess::check_stmt (gimple *stmt)
       if (e->flags & EDGE_EH)
 	return;
 
-      tree var = gimple_assign_lhs (stmt);
+      tree var = gimple_assign_lhs (assign);
       m_clobbers.put (var, stmt);
       return;
     }
 
-  if (is_gimple_assign (stmt))
+  if (assign)
     {
       /* Clobbered unnamed temporaries such as compound literals can be
 	 revived.  Check for an assignment to one and remove it from
 	 M_CLOBBERS.  */
-      tree lhs = gimple_assign_lhs (stmt);
+      tree lhs = gimple_assign_lhs (assign);
       while (handled_component_p (lhs))
 	lhs = TREE_OPERAND (lhs, 0);
 
@@ -4559,40 +4569,8 @@ pass_waccess::check_block (basic_block bb)
 tree
 pass_waccess::gimple_call_return_arg (gcall *call)
 {
-  /* Check for attribute fn spec to see if the function returns one
-     of its arguments.  */
-  attr_fnspec fnspec = gimple_call_fnspec (call);
   unsigned int argno;
-  if (!fnspec.returns_arg (&argno))
-    {
-      if (gimple_call_num_args (call) < 1)
-	return NULL_TREE;
-
-      if (!gimple_call_builtin_p (call, BUILT_IN_NORMAL))
-	return NULL_TREE;
-
-      tree fndecl = gimple_call_fndecl (call);
-      switch (DECL_FUNCTION_CODE (fndecl))
-	{
-	case BUILT_IN_MEMPCPY:
-	case BUILT_IN_MEMPCPY_CHK:
-	case BUILT_IN_MEMCHR:
-	case BUILT_IN_STRCHR:
-	case BUILT_IN_STRRCHR:
-	case BUILT_IN_STRSTR:
-	case BUILT_IN_STPCPY:
-	case BUILT_IN_STPCPY_CHK:
-	case BUILT_IN_STPNCPY:
-	case BUILT_IN_STPNCPY_CHK:
-	  argno = 0;
-	  break;
-
-	default:
-	  return NULL_TREE;
-	}
-    }
-
-  if (gimple_call_num_args (call) <= argno)
+  if (!gimple_call_return_arg_index (call, &argno))
     return NULL_TREE;
 
   return gimple_call_arg (call, argno);
@@ -4655,12 +4633,13 @@ pass_waccess::check_dangling_stores (basic_block bb,
 	   use the escaped locals.  */
 	return false;
 
-      if (!is_gimple_assign (stmt) || gimple_clobber_p (stmt)
+      gassign *assign = dyn_cast<gassign *> (stmt);
+      if (!assign || gimple_clobber_p (stmt)
 	  || !gimple_store_p (stmt))
 	continue;
 
       access_ref lhs_ref;
-      tree lhs = gimple_assign_lhs (stmt);
+      tree lhs = gimple_assign_lhs (assign);
       if (!m_ptr_qry.get_ref (lhs, stmt, &lhs_ref, 0))
 	continue;
 
@@ -4776,9 +4755,9 @@ pass_waccess::check_dangling_uses ()
 	 from VAR) happens after the clobber.  If so, warn.  */
 
       gimple *def_stmt = SSA_NAME_DEF_STMT (var);
-      if (is_gimple_assign (def_stmt))
+      if (auto assign = dyn_cast<gassign *> (def_stmt))
 	{
-	  tree rhs = gimple_assign_rhs1 (def_stmt);
+	  tree rhs = gimple_assign_rhs1 (assign);
 	  if (TREE_CODE (rhs) == ADDR_EXPR)
 	    {
 	      if (!POINTER_TYPE_P (TREE_TYPE (var)))

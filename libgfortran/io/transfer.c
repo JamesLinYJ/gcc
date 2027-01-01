@@ -129,6 +129,14 @@ extern void transfer_array_write (st_parameter_dt *, gfc_array_char *, int,
 			    gfc_charlen_type);
 export_proto(transfer_array_write);
 
+extern void transfer_array_span (st_parameter_dt *, gfc_array_char *, int,
+				 gfc_charlen_type);
+export_proto(transfer_array_span);
+
+extern void transfer_array_span_write (st_parameter_dt *, gfc_array_char *,
+				       int, gfc_charlen_type);
+export_proto(transfer_array_span_write);
+
 /* User defined derived type input/output.  */
 extern void
 transfer_derived (st_parameter_dt *dtp, void *dtio_source, void *dtio_proc);
@@ -556,13 +564,16 @@ read_block_form (st_parameter_dt *dtp, size_t *nbytes)
       (dtp->u.p.current_unit->flags.access == ACCESS_SEQUENTIAL ||
        dtp->u.p.current_unit->flags.access == ACCESS_STREAM))
     {
+      int prev_seen_eor = dtp->u.p.sf_seen_eor;
+
       if (is_internal_unit (dtp))
 	source = read_sf_internal (dtp, nbytes);
       else
 	source = read_sf (dtp, nbytes);
 
+      /* Count the record terminator only on the read that consumed it.  */
       dtp->u.p.current_unit->strm_pos +=
-	(gfc_offset) (*nbytes + dtp->u.p.sf_seen_eor);
+	(gfc_offset) (*nbytes + dtp->u.p.sf_seen_eor - prev_seen_eor);
       return source;
     }
 
@@ -1588,6 +1599,52 @@ get_dt_format (char *p, gfc_charlen_type *length)
 }
 
 
+/* Characters transferred so far past the left tab limit, not counting a
+   record terminator already read.  A stream unit keeps no record length,
+   so use the format buffer, whose start is the left tab limit.  */
+
+static int
+record_bytes_used (st_parameter_dt *dtp)
+{
+  if (is_stream_io (dtp))
+    return (int) dtp->u.p.current_unit->fbuf->pos - dtp->u.p.sf_seen_eor;
+  return (int) (dtp->u.p.current_unit->recl
+		- dtp->u.p.current_unit->bytes_left);
+}
+
+
+/* Move the input position to character POS past the left tab limit
+   (F2023 13.8.1.2), which may lie past the end of the record.  */
+
+static void
+read_tab (st_parameter_dt *dtp, int pos)
+{
+  int used = record_bytes_used (dtp);
+
+  if (pos < used)
+    {
+      /* Moving back into the record also unreads its terminator.  */
+      int back = used - pos;
+
+      if (is_internal_unit (dtp))
+	sseek (dtp->u.p.current_unit->s, -back, SEEK_CUR);
+      else
+	{
+	  back += dtp->u.p.sf_seen_eor;
+	  fbuf_seek (dtp->u.p.current_unit, -back, SEEK_CUR);
+	}
+      dtp->u.p.sf_seen_eor = 0;
+      dtp->u.p.current_unit->bytes_left += used - pos;
+      dtp->u.p.current_unit->strm_pos -= back;
+    }
+  else if (pos > used)
+    read_x (dtp, pos - used);
+
+  used = record_bytes_used (dtp);
+  dtp->u.p.pending_spaces = pos > used ? pos - used : 0;
+}
+
+
 /* This function is in the main loop for a formatted data transfer
    statement.  It would be natural to implement this as a coroutine
    with the user program, but C makes that awkward.  We loop,
@@ -1652,11 +1709,7 @@ formatted_transfer_scalar_read (st_parameter_dt *dtp, bt type, void *p, int kind
 
       t = f->format;
 
-      bytes_used = (int)(dtp->u.p.current_unit->recl
-		   - dtp->u.p.current_unit->bytes_left);
-
-      if (is_stream_io(dtp))
-	bytes_used = 0;
+      bytes_used = record_bytes_used (dtp) + dtp->u.p.pending_spaces;
 
       switch (t)
 	{
@@ -1891,10 +1944,7 @@ formatted_transfer_scalar_read (st_parameter_dt *dtp, bt type, void *p, int kind
 	case FMT_X:
 	case FMT_TR:
 	  consume_data_flag = 0;
-	  dtp->u.p.skips += f->u.n;
-	  pos = bytes_used + dtp->u.p.skips - 1;
-	  dtp->u.p.pending_spaces = pos - dtp->u.p.max_pos + 1;
-	  read_x (dtp, f->u.n);
+	  read_tab (dtp, bytes_used + f->u.n);
 	  break;
 
 	case FMT_TL:
@@ -1902,18 +1952,7 @@ formatted_transfer_scalar_read (st_parameter_dt *dtp, bt type, void *p, int kind
 	  consume_data_flag = 0;
 
 	  if (f->format == FMT_TL)
-	    {
-	      /* Handle the special case when no bytes have been used yet.
-	         Cannot go below zero. */
-	      if (bytes_used == 0)
-		{
-		  dtp->u.p.pending_spaces -= f->u.n;
-		  dtp->u.p.skips -= f->u.n;
-		  dtp->u.p.skips = dtp->u.p.skips < 0 ? 0 : dtp->u.p.skips;
-		}
-
-	      pos = bytes_used - f->u.n;
-	    }
+	    pos = bytes_used - f->u.n;
 	  else /* FMT_T */
 	    pos = f->u.n - 1;
 
@@ -1922,35 +1961,7 @@ formatted_transfer_scalar_read (st_parameter_dt *dtp, bt type, void *p, int kind
 	     beyond the end of record because a subsequent tab could
 	     bring us back again.  */
 	  pos = pos < 0 ? 0 : pos;
-
-	  dtp->u.p.skips = dtp->u.p.skips + pos - bytes_used;
-	  dtp->u.p.pending_spaces = dtp->u.p.pending_spaces
-				    + pos - dtp->u.p.max_pos;
-	  dtp->u.p.pending_spaces = dtp->u.p.pending_spaces < 0
-				    ? 0 : dtp->u.p.pending_spaces;
-	  if (dtp->u.p.skips == 0)
-	    break;
-
-	  /* Adjust everything for end-of-record condition */
-	  if (dtp->u.p.sf_seen_eor && !is_internal_unit (dtp))
-	    {
-              dtp->u.p.current_unit->bytes_left -= dtp->u.p.sf_seen_eor;
-              dtp->u.p.skips -= dtp->u.p.sf_seen_eor;
-	      bytes_used = pos;
-	      if (dtp->u.p.pending_spaces == 0)
-		dtp->u.p.sf_seen_eor = 0;
-	    }
-	  if (dtp->u.p.skips < 0)
-	    {
-              if (is_internal_unit (dtp))
-                sseek (dtp->u.p.current_unit->s, dtp->u.p.skips, SEEK_CUR);
-              else
-                fbuf_seek (dtp->u.p.current_unit, dtp->u.p.skips, SEEK_CUR);
-	      dtp->u.p.current_unit->bytes_left -= (gfc_offset) dtp->u.p.skips;
-	      dtp->u.p.skips = dtp->u.p.pending_spaces = 0;
-	    }
-	  else
-	    read_x (dtp, dtp->u.p.skips);
+	  read_tab (dtp, pos);
 	  break;
 
 	case FMT_S:
@@ -2819,14 +2830,17 @@ transfer_complex_write (st_parameter_dt *dtp, void *p, int kind)
   transfer_complex (dtp, p, kind);
 }
 
+/* Transfer the array DESC.  SPAN is the distance in bytes between elements
+   that are one stride apart.  */
+
 void
 transfer_array_inner (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
-		      gfc_charlen_type charlen)
+		      gfc_charlen_type charlen, index_type span)
 {
   index_type count[GFC_MAX_DIMENSIONS];
   index_type extent[GFC_MAX_DIMENSIONS];
   index_type stride[GFC_MAX_DIMENSIONS];
-  index_type stride0, rank, size, n;
+  index_type stride0, rank, size, n, r;
   size_t tsize;
   char *data;
   bt iotype;
@@ -2841,23 +2855,47 @@ transfer_array_inner (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
 
   rank = GFC_DESCRIPTOR_RANK (desc);
 
-  for (n = 0; n < rank; n++)
+  for (n = 0, r = 0; n < rank; n++)
     {
-      count[n] = 0;
-      stride[n] = GFC_DESCRIPTOR_STRIDE_BYTES(desc,n);
-      extent[n] = GFC_DESCRIPTOR_EXTENT(desc,n);
+      index_type sn = GFC_DESCRIPTOR_STRIDE (desc, n) * span;
+      index_type en = GFC_DESCRIPTOR_EXTENT (desc, n);
 
       /* If the extent of even one dimension is zero, then the entire
 	 array section contains zero elements, so we return after writing
 	 a zero array record.  */
-      if (extent[n] <= 0)
+      if (en <= 0)
 	{
 	  data = NULL;
 	  tsize = 0;
 	  dtp->u.p.transfer (dtp, iotype, data, kind, size, tsize);
 	  return;
 	}
+
+      /* A dimension of extent 1 does not move through memory.  Merge the
+	 leading dimensions that are contiguous in memory, so that they
+	 are transferred in one piece.  */
+      if (en == 1)
+	continue;
+      if (r == 1 && stride[0] == size && sn == size * extent[0])
+	extent[0] *= en;
+      else
+	{
+	  count[r] = 0;
+	  stride[r] = sn;
+	  extent[r] = en;
+	  r++;
+	}
     }
+
+  /* Every extent is 1: a single element.  */
+  if (r == 0)
+    {
+      count[0] = 0;
+      stride[0] = size;
+      extent[0] = 1;
+      r = 1;
+    }
+  rank = r;
 
   stride0 = stride[0];
 
@@ -2931,12 +2969,20 @@ transfer_array_inner (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
     }
 }
 
-void
-transfer_array (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
-	        gfc_charlen_type charlen)
+/* Take the elements to be one element size apart unless USE_SPAN, because
+   the span of a descriptor from an older compiler, or of one that is not a
+   pointer, is not always set.  */
+
+static void
+transfer_array_1 (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
+		  gfc_charlen_type charlen, bool use_span)
 {
+  index_type span;
+
   if ((dtp->common.flags & IOPARM_LIBRETURN_MASK) != IOPARM_LIBRETURN_OK)
     return;
+
+  span = use_span ? desc->span : (index_type) GFC_DESCRIPTOR_SIZE (desc);
 
   if (dtp->u.p.current_unit && dtp->u.p.current_unit->au)
     {
@@ -2951,13 +2997,21 @@ transfer_array (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
 	  memcpy (args.array.desc, desc, sz);
 	  args.array.kind = kind;
 	  args.array.charlen = charlen;
+	  args.array.span = span;
 	  enqueue_transfer (dtp->u.p.current_unit->au, &args,
 			    AIO_TRANSFER_ARRAY);
 	  return;
 	}
     }
   /* Come here if there was no asynchronous I/O to be scheduled.  */
-  transfer_array_inner (dtp, desc, kind, charlen);
+  transfer_array_inner (dtp, desc, kind, charlen, span);
+}
+
+void
+transfer_array (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
+		gfc_charlen_type charlen)
+{
+  transfer_array_1 (dtp, desc, kind, charlen, false);
 }
 
 
@@ -2968,6 +3022,23 @@ transfer_array_write (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
   transfer_array (dtp, desc, kind, charlen);
 }
 
+/* Entry points for pointer arrays, whose span may differ from the element
+   size.  */
+
+void
+transfer_array_span (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
+		     gfc_charlen_type charlen)
+{
+  transfer_array_1 (dtp, desc, kind, charlen, true);
+}
+
+void
+transfer_array_span_write (st_parameter_dt *dtp, gfc_array_char *desc,
+			   int kind, gfc_charlen_type charlen)
+{
+  transfer_array_span (dtp, desc, kind, charlen);
+}
+
 
 /* User defined input/output iomsg. */
 
@@ -2976,6 +3047,14 @@ transfer_array_write (st_parameter_dt *dtp, gfc_array_char *desc, int kind,
 void
 transfer_derived (st_parameter_dt *parent, void *dtio_source, void *dtio_proc)
 {
+  if (parent->u.p.current_unit && parent->u.p.current_unit->au
+      && parent->u.p.async)
+    {
+      generate_error (&parent->common, LIBERROR_OPTION_CONFLICT,
+		      "Derived type with defined I/O in asynchronous "
+		      "data transfer statement");
+      return;
+    }
   if (parent->u.p.current_unit)
     {
       if (parent->u.p.current_unit->flags.form == FORM_UNFORMATTED)
@@ -3155,6 +3234,18 @@ pre_position (st_parameter_dt *dtp)
 }
 
 
+/* Return true if a namelist object is processed by defined I/O.  */
+
+static bool
+namelist_has_dtio (const namelist_info *nl)
+{
+  for (; nl; nl = nl->next)
+    if (nl->dtio_sub != NULL)
+      return true;
+  return false;
+}
+
+
 /* Initialize things for a data transfer.  This code is common for
    both reading and writing.  */
 
@@ -3165,6 +3256,7 @@ data_transfer_init (st_parameter_dt *dtp, int read_flag)
   GFC_INTEGER_4 cf = dtp->common.flags;
   namelist_info *ionml;
   async_unit *au;
+  bool async = false;
 
   NOTE ("data_transfer_init");
 
@@ -3292,13 +3384,20 @@ data_transfer_init (st_parameter_dt *dtp, int read_flag)
 			  "ASYHCRONOUS='YES' in OPEN");
 	  return;
 	}
-      dtp->u.p.async = f == ASYNC_YES;
+      async = f == ASYNC_YES;
     }
 
+  /* Neither a parent nor a child data transfer statement may be
+     asynchronous (F2023 12.6.4.8.3).  */
   au = dtp->u.p.current_unit->au;
+  if (au && async
+      && ((cf & IOPARM_DT_HAS_UDTIO)
+	  || dtp->u.p.current_unit->child_dtio > 0
+	  || namelist_has_dtio (ionml)))
+    async = false;
   if (au)
     {
-      if (dtp->u.p.async)
+      if (async)
 	{
 	  /* If this is an asynchronous I/O statement, collect errors and
 	     return if there are any.  */
@@ -3336,7 +3435,7 @@ data_transfer_init (st_parameter_dt *dtp, int read_flag)
   /* Check the format.  */
 
   if ((cf & IOPARM_DT_HAS_FORMAT) != 0)
-    parse_format (dtp);
+    parse_format (dtp, au && async);
 
   if (dtp->u.p.current_unit->flags.form == FORM_UNFORMATTED
       && (cf & (IOPARM_DT_HAS_FORMAT | IOPARM_DT_LIST_FORMAT))
@@ -3581,9 +3680,11 @@ data_transfer_init (st_parameter_dt *dtp, int read_flag)
 	}
     }
 
-  if (au && dtp->u.p.async)
+  if (au && async)
     {
       NOTE ("enqueue_data_transfer");
+      /* Only a statement that gets here may queue its items.  */
+      dtp->u.p.async = 1;
       enqueue_data_transfer_init (au, dtp, read_flag);
     }
   else
@@ -3599,6 +3700,11 @@ data_transfer_init_worker (st_parameter_dt *dtp, int read_flag)
   GFC_INTEGER_4 cf = dtp->common.flags;
 
   NOTE ("starting worker...");
+
+  /* Done here, in the thread that runs the statement, because later
+     statements share a cached format.  */
+  if ((cf & IOPARM_DT_HAS_FORMAT) != 0 && !dtp->u.p.format_not_saved)
+    reset_format (dtp);
 
   if (read_flag && dtp->u.p.current_unit->flags.form != FORM_UNFORMATTED
       && ((cf & IOPARM_DT_LIST_FORMAT) != 0)
@@ -3729,6 +3835,11 @@ data_transfer_init_worker (st_parameter_dt *dtp, int read_flag)
   /* Set the maximum position reached from the previous I/O operation.  This
      could be greater than zero from a previous non-advancing write.  */
   dtp->u.p.max_pos = dtp->u.p.current_unit->saved_pos;
+
+  /* Start the format buffer at the left tab limit (F2023 13.8.1.2).  */
+  if (read_flag && is_stream_io (dtp)
+      && dtp->u.p.current_unit->child_dtio == 0)
+    fbuf_flush (dtp->u.p.current_unit, READING);
 
   pre_position (dtp);
 
@@ -4429,6 +4540,7 @@ next_record (st_parameter_dt *dtp, int done)
   else
     next_record_w (dtp, done);
 
+  dtp->u.p.pending_spaces = 0;
   fbuf_flush (dtp->u.p.current_unit, dtp->u.p.mode);
 
   if (!is_stream_io (dtp))
@@ -4468,7 +4580,8 @@ finalize_transfer (st_parameter_dt *dtp)
   GFC_INTEGER_4 cf = dtp->common.flags;
 
   if ((dtp->u.p.ionml != NULL)
-      && (cf & IOPARM_DT_HAS_NAMELIST_NAME) != 0)
+      && (cf & IOPARM_DT_HAS_NAMELIST_NAME) != 0
+      && (cf & IOPARM_LIBRETURN_MASK) == IOPARM_LIBRETURN_OK)
     {
        if (dtp->u.p.current_unit->flags.form == FORM_UNFORMATTED)
 	 {
@@ -4586,7 +4699,7 @@ finalize_transfer (st_parameter_dt *dtp)
 	  && dtp->u.p.current_unit->s)
 	{
 	  sclose (dtp->u.p.current_unit->s);
-	  dtp->u.p.current_unit->s = NULL;
+	  set_unit_stream (dtp->u.p.current_unit, NULL);
 	}
     }
 
@@ -4689,6 +4802,12 @@ st_read_done_worker (st_parameter_dt *dtp, bool unlock)
 
   free_ionml (dtp);
 
+  /* An error leaves the list-read buffers allocated.  */
+  free (dtp->u.p.saved_string);
+  dtp->u.p.saved_string = NULL;
+  free (dtp->u.p.line_buffer);
+  dtp->u.p.line_buffer = NULL;
+
   /* If this is a parent READ statement we do not need to retain the
      internal unit structure for child use.  */
   if (dtp->u.p.current_unit != NULL
@@ -4727,19 +4846,26 @@ st_read_done (st_parameter_dt *dtp)
 {
   if (dtp->u.p.current_unit)
     {
-      if (dtp->u.p.current_unit->au)
+      if (dtp->u.p.current_unit->au && dtp->u.p.async)
 	{
 	  if (dtp->common.flags & IOPARM_DT_HAS_ID)
 	    *dtp->id = enqueue_done_id (dtp->u.p.current_unit->au, AIO_READ_DONE);
 	  else
-	    {
-	      if (dtp->u.p.async)
-		enqueue_done (dtp->u.p.current_unit->au, AIO_READ_DONE);
-	    }
+	    enqueue_done (dtp->u.p.current_unit->au, AIO_READ_DONE);
 	  unlock_unit (dtp->u.p.current_unit);
 	}
       else
-	st_read_done_worker (dtp, true);  /* Calls unlock_unit.  */
+	{
+	  if (dtp->u.p.current_unit->au)
+	    {
+	      /* Earlier statements may still be queued if this one is
+		 asynchronous and failed before it was.  */
+	      async_drain (dtp->u.p.current_unit->au);
+	      if (dtp->common.flags & IOPARM_DT_HAS_ID)
+		*dtp->id = async_complete_id (dtp->u.p.current_unit->au);
+	    }
+	  st_read_done_worker (dtp, true);  /* Calls unlock_unit.  */
+	}
     }
 
   library_end ();
@@ -4765,8 +4891,11 @@ st_write_done_worker (st_parameter_dt *dtp, bool unlock)
   if (dtp->u.p.current_unit != NULL
       && dtp->u.p.current_unit->child_dtio == 0)
     {
-      /* Deal with endfile conditions associated with sequential files.  */
-      if (dtp->u.p.current_unit->flags.access == ACCESS_SEQUENTIAL)
+      /* Deal with endfile conditions associated with sequential files.
+	 A statement that failed leaves the file as it is.  */
+      if (dtp->u.p.current_unit->flags.access == ACCESS_SEQUENTIAL
+	  && ((dtp->common.flags & IOPARM_LIBRETURN_MASK)
+	      == IOPARM_LIBRETURN_OK))
 	switch (dtp->u.p.current_unit->endfile)
 	  {
 	  case AT_ENDFILE:		/* Remain at the endfile record.  */
@@ -4832,16 +4961,20 @@ st_write_done (st_parameter_dt *dtp)
 	    *dtp->id = enqueue_done_id (dtp->u.p.current_unit->au,
 					AIO_WRITE_DONE);
 	  else
-	    {
-	      /* We perform synchronous I/O on an asynchronous unit, so no need
-		 to enqueue AIO_READ_DONE.  */
-	      if (dtp->u.p.async)
-		enqueue_done (dtp->u.p.current_unit->au, AIO_WRITE_DONE);
-	    }
+	    enqueue_done (dtp->u.p.current_unit->au, AIO_WRITE_DONE);
 	  unlock_unit (dtp->u.p.current_unit);
 	}
       else
-	st_write_done_worker (dtp, true);  /* Calls unlock_unit.  */
+	{
+	  if (dtp->u.p.current_unit->au)
+	    {
+	      /* See st_read_done.  */
+	      async_drain (dtp->u.p.current_unit->au);
+	      if (dtp->common.flags & IOPARM_DT_HAS_ID)
+		*dtp->id = async_complete_id (dtp->u.p.current_unit->au);
+	    }
+	  st_write_done_worker (dtp, true);  /* Calls unlock_unit.  */
+	}
     }
 
   library_end ();

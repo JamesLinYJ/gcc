@@ -67,6 +67,15 @@ DEF_RVV_FUNCTION (vfrec7, alu, full_preds, f_v_ops)
 
 DEF_RVV_FUNCTION (vfrec7_frm, alu_frm, full_preds, f_v_ops)
 
+// XTheadVector conversions use frm and have no fixed RTZ or ROD forms.
+DEF_RVV_FUNCTION (vfcvt_rtz_x, alu, full_preds, f_to_i_f_v_ops)
+DEF_RVV_FUNCTION (vfcvt_rtz_xu, alu, full_preds, f_to_u_f_v_ops)
+DEF_RVV_FUNCTION (vfwcvt_rtz_x, alu, full_preds, f_to_wi_f_v_ops)
+DEF_RVV_FUNCTION (vfwcvt_rtz_xu, alu, full_preds, f_to_wu_f_v_ops)
+DEF_RVV_FUNCTION (vfncvt_rtz_x, narrow_alu, full_preds, f_to_ni_f_w_ops)
+DEF_RVV_FUNCTION (vfncvt_rtz_xu, narrow_alu, full_preds, f_to_nu_f_w_ops)
+DEF_RVV_FUNCTION (vfncvt_rod_f, narrow_alu, full_preds, f_to_nf_f_w_ops)
+
 // 16.3. Vector Slide Instructions
 DEF_RVV_FUNCTION (vfslide1up, alu, full_preds, f_vvf_ops)
 DEF_RVV_FUNCTION (vfslide1down, alu, full_preds, f_vvf_ops)
@@ -431,6 +440,72 @@ DEF_RVV_FUNCTION (vfwmsac_frm, alu_frm, full_preds, f_wwfv_ops)
 DEF_RVV_FUNCTION (vfwnmsac_frm, alu_frm, full_preds, f_wwvv_ops)
 DEF_RVV_FUNCTION (vfwnmsac_frm, alu_frm, full_preds, f_wwfv_ops)
 
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVQWDOTA8I_EXT
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota8i_ss_vv_ops)
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota8i_su_vv_ops)
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota8i_us_vv_ops)
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota8i_uu_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVQWDOTA16I_EXT
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota16i_ss_vv_ops)
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota16i_su_vv_ops)
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota16i_us_vv_ops)
+DEF_RVV_FUNCTION (vqwdota, zvdota, no_mu_preds, zvqwdota16i_uu_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVFWDOTA16BF_EXT
+DEF_RVV_FUNCTION (vfwdota, zvdota, no_mu_preds, zvfwdota16bf_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVFQWDOTA8F_EXT
+DEF_RVV_FUNCTION (vfqwdota, zvdota, no_mu_preds,
+		  zvfqwdota8f_e4m3_e4m3_vv_ops)
+DEF_RVV_FUNCTION (vfqwdota, zvdota, no_mu_preds,
+		  zvfqwdota8f_e4m3_e5m2_vv_ops)
+DEF_RVV_FUNCTION (vfqwdota, zvdota, no_mu_preds,
+		  zvfqwdota8f_e5m2_e4m3_vv_ops)
+DEF_RVV_FUNCTION (vfqwdota, zvdota, no_mu_preds,
+		  zvfqwdota8f_e5m2_e5m2_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVQWBDOTA8I_EXT
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota8i_ss_vv_ops)
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota8i_su_vv_ops)
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota8i_us_vv_ops)
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota8i_uu_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVQWBDOTA16I_EXT
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota16i_ss_vv_ops)
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota16i_su_vv_ops)
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota16i_us_vv_ops)
+DEF_RVV_FUNCTION (vqwbdota, zvbdota, full_preds, zvqwbdota16i_uu_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVFWBDOTA16BF_EXT
+DEF_RVV_FUNCTION (vfwbdota, zvbdota, full_preds, zvfwbdota16bf_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVFQWBDOTA8F_EXT
+DEF_RVV_FUNCTION (vfqwbdota, zvbdota, full_preds,
+		  zvfqwbdota8f_e4m3_e4m3_vv_ops)
+DEF_RVV_FUNCTION (vfqwbdota, zvbdota, full_preds,
+		  zvfqwbdota8f_e4m3_e5m2_vv_ops)
+DEF_RVV_FUNCTION (vfqwbdota, zvbdota, full_preds,
+		  zvfqwbdota8f_e5m2_e4m3_vv_ops)
+DEF_RVV_FUNCTION (vfqwbdota, zvbdota, full_preds,
+		  zvfqwbdota8f_e5m2_e5m2_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS ZVFBDOTA32F_EXT
+DEF_RVV_FUNCTION (vfbdota, vfbdota, full_preds, zvfbdota32f_vv_ops)
+DEF_RVV_FUNCTION (vfbdota_frm, vfbdota_frm, full_preds, zvfbdota32f_vv_ops)
+
+#undef REQUIRED_EXTENSIONS
+#define REQUIRED_EXTENSIONS VECTOR_EXT
+
 // 13.8. Vector Floating-Point Square-Root Instruction
 DEF_RVV_FUNCTION (vfsqrt, alu, full_preds, f_v_ops)
 
@@ -478,8 +553,6 @@ DEF_RVV_FUNCTION (vfmv_v, move, none_tu_preds, f_f_ops)
 // 13.17. Single-Width Floating-Point/Integer Type-Convert Instructions
 DEF_RVV_FUNCTION (vfcvt_x, alu, full_preds, f_to_i_f_v_ops)
 DEF_RVV_FUNCTION (vfcvt_xu, alu, full_preds, f_to_u_f_v_ops)
-DEF_RVV_FUNCTION (vfcvt_rtz_x, alu, full_preds, f_to_i_f_v_ops)
-DEF_RVV_FUNCTION (vfcvt_rtz_xu, alu, full_preds, f_to_u_f_v_ops)
 DEF_RVV_FUNCTION (vfcvt_f, alu, full_preds, i_to_f_x_v_ops)
 DEF_RVV_FUNCTION (vfcvt_f, alu, full_preds, u_to_f_xu_v_ops)
 
@@ -491,8 +564,6 @@ DEF_RVV_FUNCTION (vfcvt_f_frm, alu_frm, full_preds, u_to_f_xu_v_ops)
 // 13.18. Widening Floating-Point/Integer Type-Convert Instructions
 DEF_RVV_FUNCTION (vfwcvt_x, alu, full_preds, f_to_wi_f_v_ops)
 DEF_RVV_FUNCTION (vfwcvt_xu, alu, full_preds, f_to_wu_f_v_ops)
-DEF_RVV_FUNCTION (vfwcvt_rtz_x, alu, full_preds, f_to_wi_f_v_ops)
-DEF_RVV_FUNCTION (vfwcvt_rtz_xu, alu, full_preds, f_to_wu_f_v_ops)
 DEF_RVV_FUNCTION (vfwcvt_f, alu, full_preds, i_to_wf_x_v_ops)
 DEF_RVV_FUNCTION (vfwcvt_f, alu, full_preds, u_to_wf_xu_v_ops)
 DEF_RVV_FUNCTION (vfwcvt_f, alu, full_preds, f_to_wf_f_v_ops)
@@ -503,12 +574,9 @@ DEF_RVV_FUNCTION (vfwcvt_xu_frm, alu_frm, full_preds, f_to_wu_f_v_ops)
 // 13.19. Narrowing Floating-Point/Integer Type-Convert Instructions
 DEF_RVV_FUNCTION (vfncvt_x, narrow_alu, full_preds, f_to_ni_f_w_ops)
 DEF_RVV_FUNCTION (vfncvt_xu, narrow_alu, full_preds, f_to_nu_f_w_ops)
-DEF_RVV_FUNCTION (vfncvt_rtz_x, narrow_alu, full_preds, f_to_ni_f_w_ops)
-DEF_RVV_FUNCTION (vfncvt_rtz_xu, narrow_alu, full_preds, f_to_nu_f_w_ops)
 DEF_RVV_FUNCTION (vfncvt_f, narrow_alu, full_preds, i_to_nf_x_w_ops)
 DEF_RVV_FUNCTION (vfncvt_f, narrow_alu, full_preds, u_to_nf_xu_w_ops)
 DEF_RVV_FUNCTION (vfncvt_f, narrow_alu, full_preds, f_to_nf_f_w_ops)
-DEF_RVV_FUNCTION (vfncvt_rod_f, narrow_alu, full_preds, f_to_nf_f_w_ops)
 
 DEF_RVV_FUNCTION (vfncvt_x_frm, narrow_alu_frm, full_preds, f_to_ni_f_w_ops)
 DEF_RVV_FUNCTION (vfncvt_xu_frm, narrow_alu_frm, full_preds, f_to_nu_f_w_ops)
@@ -780,9 +848,13 @@ DEF_RVV_FUNCTION (vfwmaccbf16_frm, alu_frm, full_preds, f32_wwfv_ops)
 /* Zvabd */
 #define REQUIRED_EXTENSIONS ZVABD_EXT
 DEF_RVV_FUNCTION (vabs,    alu, full_preds, u_s_ops)
-DEF_RVV_FUNCTION (vabd,    alu, full_preds, qu_hu_vss_ops)
-DEF_RVV_FUNCTION (vabdu,   alu, full_preds, qu_hu_vvv_ops)
+DEF_RVV_FUNCTION (vabd,    alu, full_preds, u_vss_ops)
+DEF_RVV_FUNCTION (vabd,    alu, full_preds, u_vsx_ops)
+DEF_RVV_FUNCTION (vabdu,   alu, full_preds, u_vvv_ops)
+DEF_RVV_FUNCTION (vabdu,   alu, full_preds, u_vvx_ops)
 DEF_RVV_FUNCTION (vwabda,  alu, full_preds, hu_su_wwss_ops)
+DEF_RVV_FUNCTION (vwabda,  alu, full_preds, hu_su_wwsx_ops)
 DEF_RVV_FUNCTION (vwabdau, alu, full_preds, hu_su_wwvv_ops)
+DEF_RVV_FUNCTION (vwabdau, alu, full_preds, hu_su_wwvx_ops)
 #undef REQUIRED_EXTENSIONS
 #undef DEF_RVV_FUNCTION

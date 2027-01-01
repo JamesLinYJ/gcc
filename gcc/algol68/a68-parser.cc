@@ -421,7 +421,6 @@ a68_dont_mark_here (NODE_T *p)
     case CLOSE_SYMBOL:
     case COLON_SYMBOL:
     case COMMA_SYMBOL:
-    case COMPLEX_SYMBOL:
     case COMPL_SYMBOL:
     case DO_SYMBOL:
     case ELIF_SYMBOL:
@@ -883,6 +882,7 @@ a68_new_tag (void)
   TAX_TREE_DECL (z) = NULL_TREE;
   MOIF (z) = NO_MOIF;
   EXTERN_SYMBOL (z) = NO_TEXT;
+  CTYPE (z) = NULL_TREE;
   NUMBER (z) = ++A68_PARSER (tag_number);
   return z;
 }

@@ -1344,6 +1344,9 @@ calculate_capacity( struct symbol_elem_t *e) {
     // Stop if field isn't a member of the group.
     if( end_of_group(group, field) ) break;
 
+    // Exclude 78-level entries from groups.
+    if (field->level == 78) continue;
+
     if( field->type == FldGroup ) {
       e = calculate_capacity(e);
       e--; // set e to last symbol processed (not next one, because ++e)
@@ -1828,7 +1831,6 @@ operator<<( std::ostream& os, const cbl_field_t& field ) {
 #pragma GCC diagnostic pop
 
 static std::map<size_t, std::set<size_t>> same_record_areas;
-size_t parse_error_count();
 
 /*
  * This function produces a zero-filled level number, so 1 becomes "01".  It's
@@ -1908,7 +1910,7 @@ symbols_update( size_t first, bool parsed_ok ) {
     if( !field->is_valid() )
     {
       size_t isym = p - symbols_begin();
-      symbols_dump(symbols.first_program, true);
+      symbols_dump(symbols.first_program + 18, true);
       if( symbol_at(field->parent)->type == SymFile ) {
         assert(field->parent == field_index(field) + 1);
         auto e = std::find_if( symbols_begin(field->parent), symbols_end(),
@@ -2082,7 +2084,7 @@ symbols_update( size_t first, bool parsed_ok ) {
       }
       if( parsed_ok ) {
         parser_file_add(&file);
-        update_symbol_map2(file); // Add FD name as a name for the default record. 
+        update_symbol_map2(file); // Add FD name as a name for the default record.
       }
     } else {
       if( p->type == SymField ) {
@@ -2186,6 +2188,25 @@ symbol_parent( const struct symbol_elem_t *e ) {
   return p;
 }
 
+void
+update_prior_invalid_field( const cbl_field_t *field) {
+  symbol_elem_t *e = field? symbol_at(field->our_index) :  symbols_end();
+  e--;
+  if( e->type == SymDataSection ) e--;
+  if( (e)->type == SymField ) {
+    auto f = cbl_field_of(e);
+    if( ! field ) field = f; // fake it
+    if( field->level <= f->level ) {
+      if( f->type == FldInvalid && f->data.has_initial_value() ) {
+        if( f->has_attr(quoted_e) || is_figconst(f) ) {
+          f->type = FldAlphanumeric;
+          assert(0 < f->char_capacity());
+        }
+      }
+    }
+  }
+}
+
 static bool
 had_picture( const cbl_field_t *field ) {
   if( is_elementary(field->type) ) {
@@ -2212,7 +2233,7 @@ had_picture( const cbl_field_t *field ) {
 
 void
 name_queue_t::dump( const char tag[] ) const {
-  if( ! (yydebug ) ) return;
+  if( yydebug ) {
     int i=0;
     for( const auto& namelocs : this->c ) {
       static char line[256];
@@ -2228,6 +2249,7 @@ name_queue_t::dump( const char tag[] ) const {
       dbgmsg("name_queue: %s: is empty", tag);
     }
   }
+}
 
 #if 0
 /*
@@ -2272,7 +2294,10 @@ symbol_field_parent_set( cbl_field_t *field )
       case 66: case 88:
         break;
       default:
-        return NULL; // 77/78 cannot be a parent
+        // 77 cannot be a parent
+        if (prior->level == 77) return NULL;
+        // 78 cannot be a parent, try previous element
+        if (prior->level == 78) continue;
       }
     }
 
@@ -2997,8 +3022,6 @@ symbol_field( size_t program, size_t parent, const char name[] )
       const auto& field = *cbl_field_of(&sym);
 
       if( parent > 0 && parent != field.parent ) return false;
-      if( field.is_typedef() ) return false;
-
       return 0 == strcasecmp(name, field.name);
     }
   };
@@ -3087,7 +3110,7 @@ struct symbol_elem_t *
 symbol_file( size_t program, const char name[] ) {
   auto key( elem_key_t(program, name) );
   auto p = symbols.files.find(key);
-  
+
   if( p == symbols.files.end() ) { // Look for global FD in containing program.
     while( key.program ) {
       key.program = symbol_at(key.program)->program;
@@ -3106,7 +3129,7 @@ symbol_file( size_t program, const char name[] ) {
            name, (unsigned long)p->second);
     auto e = symbol_at(p->second);
     return e;
-  }    
+  }
 
   dbgmsg("%s:%d: not found: %s", __func__, __LINE__, name);
   return nullptr;
@@ -3701,7 +3724,7 @@ static class program_temporaries_t : private symbol_temporaries_t {
     alphas.clear();
   }
 } program_temporaries;
-        
+
 /*
  * Supply a reference to the current list of temporaries for use by codegen to free
  * the memory if it decides to return to the caller.
@@ -4368,18 +4391,35 @@ cbl_field_t::encode( size_t srclen, cbl_loc_t loc ) {
         gcc_assert(0 < inbytesleft);
         if( loc.first_line == 0 )
           loc = symbol_field_location(field_index(this));
-        if( type == FldNumericEdited ) {
+        switch( type ) {
+        case FldNumericEdited:
           // Tolerate trailing zeros for P-values
           if( data.rdigits < 0 ) {
             if( inbytesleft <= size_t(data.rdigits * -1) ) {
-             bool all_zeros = std::all_of(reinterpret_cast<const char*>(inbuf),
-                                          data.original() + srclen,
-                                          [](char ch) {
-                                            return '0' == ch;
-                                          });
+              bool all_zeros = std::all_of(reinterpret_cast<const char*>(inbuf),
+                                           data.original() + srclen,
+                                           [](char ch) {
+                                             return '0' == ch;
+                                           });
               if( all_zeros ) return nullptr;
             }
           }
+          break;
+        default:
+          if( ! is_numeric(this) ) {
+            bool all_blank = std::all_of(reinterpret_cast<const char*>(inbuf),
+                                         data.original() + srclen,
+                                         [](char ch) {
+                                           return 0x20 == ch;
+                                         });
+            if( all_blank ) {
+              cbl_message(loc, MfValueClause,
+                          "VALUE %qs is too long to initialize %qs, discarded %qs",
+                          data.original(), name, inbuf);
+              return nullptr;
+            }
+          }
+          break;
         }
         error_msg( loc,
                    "VALUE %qs is too long to initialize %qs, discarded %qs",
@@ -4665,7 +4705,9 @@ symbol_program_add( size_t program, cbl_label_t *input )
                         if( program == elem.program ) {
                           auto L = cbl_label_of(&elem);
                           if( ! L->prototype ) { // prototypes don't count
-                            return 0 == strcasecmp(name, L->name);
+                            if( L->type == LblProgram ) {
+                              return 0 == strcasecmp(name, L->name);
+                            }
                           }
                         }
                       }
@@ -4796,13 +4838,10 @@ char *
 expand_picture(const char *picture)
   {
   // The caller should free() the return value.
-  assert(strlen(picture) < PICTURE_MAX); // guaranteed by picset() in scanner
-  size_t retval_length = PICTURE_MAX;
-  char *retval = static_cast<char *>(xmalloc(retval_length));
+  std::string retval;
 
   int ch;
   int prior_ch = NULLCH;
-  char *d = retval;
   const char *p = picture;
   long repeat;
   int currency_symbol = NULLCH;
@@ -4823,16 +4862,16 @@ expand_picture(const char *picture)
       p = endchar + 1;
       while(repeat--)
         {
-        *d++ = prior_ch;
+        retval += prior_ch;
         }
       }
     else
       {
       prior_ch = ch;
-      *d++ = ch;
+      retval += ch;
       }
 
-    if( ! __gg__currency_signs[ch].empty() )
+    if( !__gg__currency_signs[ch].empty() )
       {
       // We are going to be mapping ch to a string in the final result:
       prior_ch = ch;
@@ -4840,36 +4879,36 @@ expand_picture(const char *picture)
       }
     }
 
-  size_t dest_length = d-retval;
-
   // We have to take into account the possibility that the currency symbol
   // mapping might be to a string of more than one character:
 
   if( currency_symbol )
     {
     size_t sign_length = __gg__currency_signs[currency_symbol].size();
-    assert(0 < sign_length);    
+    gcc_assert(0 < sign_length);
     if( --sign_length )
       {
-      char *pcurrency = strchr(retval, currency_symbol);
-      assert(pcurrency);
-      memmove(    pcurrency + sign_length,
-                  pcurrency,
-                  dest_length - (pcurrency-retval));
+      // The currency sign text is more than one character.
+      // Copy everything up to the first currency symbol:
+      size_t nfound = retval.find(currency_symbol);
+      gcc_assert(nfound != std::string::npos);
+      std::string temp = retval.substr(0, nfound);
+      // Lay down 'B' to make room for the currency sign text
       for(size_t i=0; i<sign_length; i++)
         {
-        pcurrency[i] = ascii_B;
+        temp += ascii_B;
         }
-      dest_length += sign_length;
+      // And then tack on the rest of the original
+      temp += retval.substr(nfound);
+
+      // And that becomes the retval:
+      retval = temp;
       }
     }
-  retval[dest_length] = NULLCH;
 
   // To ease the workload on interpreting the PICTURE string at run time, we
-  // are going to convert everything we can to upper case.  We also convert
-  // V to decimal point, for the same reason.  Characters that might be
-  // currency symbols have to be left in their uppercase or lowercase original
-  // state.
+  // are going to convert everything we can to upper case.
+  size_t dest_length = retval.size();
   for(size_t i=0; i<dest_length; i++)
     {
     switch(retval[i])
@@ -4881,18 +4920,15 @@ expand_picture(const char *picture)
       case ascii_s:
       case ascii_x:
       case ascii_z:
-        retval[i] = TOUPPER(retval[i]);
-        break;
-      case ascii_V:
       case ascii_v:
-        retval[i] = __gg__decimal_point;
+        retval[i] = TOUPPER(retval[i]);
         break;
 
       // We need special processing for DB.  When they appear as the final two
       // characters, they are the accounting sign "DB" indicator and we have to
-      // leave the case as the programmer established it.  Otherwise we have to 
+      // leave the case as the programmer established it.  Otherwise we have to
       // make the 'B' uppercase.
-      
+
       case ascii_B:
       case ascii_b:
         if( i < dest_length-1 )
@@ -4909,7 +4945,231 @@ expand_picture(const char *picture)
         break;
       }
     }
-  return retval;
+
+  // The V character is virtual in numeric_editing, so get rid of it
+  size_t nfound = retval.find(ascii_V);
+  if( nfound != std::string::npos )
+    {
+    retval.erase(nfound, 1);
+    }
+  return xstrdup(retval.c_str());
+  }
+
+char *
+expand_expanded(char *expanded)
+  {
+  if(strlen(expanded) == 0)
+    {
+    return expanded;
+    }
+
+  // expanded is a malloced numeric-edited string.  We need to make it six
+  // characters longer:
+
+  unsigned char *dest =
+                   static_cast<unsigned char *>(xmalloc(strlen(expanded)+ 7));
+  memcpy(dest, expanded, strlen(expanded)+1);
+  free(expanded);
+  expanded = reinterpret_cast<char *>(dest);
+
+  /* In order to make __gg__string_to_numeric_edited() run quickly, we are
+     going to process the expanded picture string especially for it.  What we
+     do here:
+
+     Convert B to space, taking care not to touch a final 'DB'
+
+     Find the currency picture symbol
+
+     Find the span of any '$$', '++', '--' 'Z', and '*' runs.
+
+     For any '$$', '++' and '--' runs, replace the first such char with a
+     space, and all the others with '9'
+
+     For any 'Z' and '*' runs, replace all the characters with '9'.
+
+     Figure out if any of the original picture characters are '9'.
+
+     That information gets encoded into six characters that are appended to
+     the modified string.
+
+     Offset 0:   The currency character
+     Offset 1:   The floating character (space if empty)
+     Offset 2-3: The starting index of the float.
+     Offset 3-4: The one-past-the-end index of the float.
+
+     When there are '9' characters in the original, the 0x40 bit of offset 2
+     is turned on, turning '0'-'9' into 'q'-'y'
+
+     Is everybody ready?  Then we'll begin.    */
+
+  int length_d = strlen(expanded);
+
+  unsigned char currency_char = ascii_space;
+  // Note that the currency_picture can be upper- or lower-case, and mean
+  // separate things in IBM.  In ISO COBOL, the comparison is case-insensitive.
+
+  unsigned floating_char = ascii_space;
+  int leftmost_float = -1;
+  int rightmost_float = -1;  // This is a one-past-the-end index
+
+  bool got_nines = false;
+
+  for(int i=0; i<length_d; i++)
+    {
+    int ch = (unsigned int)dest[i] & 0xFF;
+    if( !__gg__currency_signs[ch].empty() )
+      {
+      currency_char = ch;
+      break;
+      }
+    }
+
+  for(int i=0; i<length_d; i++)
+    {
+    if( dest[i] == ascii_9 )
+      {
+      got_nines = true;
+      break;
+      }
+    }
+
+  if( dest[0] == ascii_B )
+    {
+    dest[0] = ascii_space;
+    }
+  for(int i=1; i<length_d; i++)
+    {
+    if( dest[i] == ascii_B && dest[i-1] != ascii_D && dest[i-1] != ascii_d )
+      {
+      dest[i] = ascii_space;
+      }
+    }
+
+  if( currency_char != ascii_space )
+    {
+    leftmost_float =
+      static_cast<unsigned char *>(memchr(dest, currency_char, length_d)) - dest;
+    rightmost_float =
+      static_cast<unsigned char *>(memrchr(dest, currency_char, length_d)) - dest + 1;
+    if( rightmost_float > leftmost_float+1 )
+      {
+      floating_char = currency_char;
+      // Turn the first floating character into a space
+      dest[leftmost_float] = ascii_space;
+      for(int i=leftmost_float+1; i<rightmost_float; i++)
+        {
+        // Of the remainder, turn all floating characters into '9', so that
+        // they will be filled with numerical data from 'source'.
+        if( dest[i] == floating_char )
+          {
+          dest[i] = ascii_9;
+          }
+        }
+      }
+    else
+      {
+      leftmost_float = rightmost_float = -1;
+      }
+    }
+
+  if( memchr(dest, ascii_minus, length_d) )
+    {
+    int leftmost =
+      static_cast<unsigned char *>(memchr(dest, ascii_minus, length_d)) - dest;
+    int rightmost =
+      static_cast<unsigned char *>(memrchr(dest, ascii_minus, length_d)) - dest + 1;
+    if( rightmost > leftmost+1 )
+      {
+      floating_char = ascii_minus;
+      leftmost_float = leftmost;
+      rightmost_float = rightmost;
+      for(int i=leftmost_float+1; i<rightmost_float; i++)
+        {
+        // Of the remainder, turn all floating characters into '9', so that
+        // they will be filled with numerical data from 'source'.
+        if( dest[i] == floating_char )
+          {
+          dest[i] = ascii_9;
+          }
+        }
+      }
+    }
+
+  if( memchr(dest, ascii_plus, length_d) )
+    {
+    int leftmost =
+      static_cast<unsigned char *>(memchr(dest, ascii_plus, length_d)) - dest;
+    int rightmost =
+      static_cast<unsigned char *>(memrchr(dest, ascii_plus, length_d)) - dest + 1;
+    if( rightmost > leftmost+1 )
+      {
+      floating_char = ascii_plus;
+      leftmost_float = leftmost;
+      rightmost_float = rightmost;
+      for(int i=leftmost_float+1; i<rightmost_float; i++)
+        {
+        // Of the remainder, turn all floating characters into '9', so that
+        // they will be filled with numerical data from 'source'.
+        if( dest[i] == floating_char )
+          {
+          dest[i] = ascii_9;
+          }
+        }
+      }
+    }
+
+  if( memchr(dest, ascii_asterisk, length_d) )
+    {
+    floating_char = ascii_asterisk;
+    leftmost_float =
+      static_cast<unsigned char *>(memchr(dest, ascii_asterisk, length_d)) - dest;
+    rightmost_float =
+      static_cast<unsigned char *>(memrchr(dest, ascii_asterisk, length_d)) - dest + 1;
+    for(int i=leftmost_float; i<rightmost_float; i++)
+      {
+      // Turn all floating characters into '9', so that
+      // they will be filled with numerical data from 'source'.
+      if( dest[i] == floating_char )
+        {
+        dest[i] = ascii_9;
+        }
+      }
+    }
+
+  if( memchr(dest, ascii_Z, length_d) )
+    {
+    floating_char = ascii_Z;
+    leftmost_float =
+      static_cast<unsigned char *>(memchr(dest, ascii_Z, length_d)) - dest;
+    rightmost_float =
+      static_cast<unsigned char *>(memrchr(dest, ascii_Z, length_d)) - dest + 1;
+    for(int i=leftmost_float; i<rightmost_float; i++)
+      {
+      // Turn all floating characters into '9', so that
+      // they will be filled with numerical data from 'source'.
+      if( dest[i] == floating_char )
+        {
+        dest[i] = ascii_9;
+        }
+      }
+    }
+
+  char extra[7] = "      ";
+  extra[0] = currency_char;
+  if( floating_char != ascii_space )
+    {
+    extra[1] = floating_char;
+    extra[2] = leftmost_float  / 10 + ascii_0;
+    extra[3] = leftmost_float  % 10 + ascii_0;
+    extra[4] = rightmost_float / 10 + ascii_0;
+    extra[5] = rightmost_float % 10 + ascii_0;
+    if( got_nines )
+      {
+      extra[2] |= 0x40;
+      }
+    }
+  strcat(expanded, extra);
+  return expanded;
   }
 
 int
@@ -5129,6 +5389,10 @@ symbol_program_callables( size_t program ) {
   symbolset_t callables = common_callables[program];
 
   auto self = cbl_label_of(symbol_at(program));
+  // A recursive program can call itself even when it is not COMMON.
+  if( self->recursive ) {
+    callables.insert(program);
+  }
   auto start_with = 0 < self->parent? self->parent : program;
 
   // Build a list of programs reachable by the current program.
@@ -5582,7 +5846,7 @@ cbl_file_t::filename_of() const {
   if( filename != 0 ) { return cbl_field_of(symbol_at(filename))->name; }
   if( device != 0 ) {
     auto dev = cbl_special_name_of(symbol_at(device));
-    if( dev->os_filename[0] != '\0' ) return dev->os_filename; 
+    if( dev->os_filename[0] != '\0' ) return dev->os_filename;
   }
   return nullptr;
 }
@@ -5675,6 +5939,39 @@ ast_file_status_between( file_status_t lower, file_status_t upper ) {
   parser_logop( cond.both, cond.lb, and_op, cond.ub );
 
   return cond.both;
+}
+
+bool
+is_stringworthy( const cbl_field_t *field, bool const_ok ) {
+  switch ( field->type ) {
+  case FldGroup:
+  case FldAlphanumeric:
+  case FldNumericDisplay:
+    return true;
+  case FldLiteralA:
+  case FldLiteralN:
+    return const_ok;
+    // edited ok, too
+  case FldAlphaEdited:
+  case FldNumericEdited:
+    return true;
+  case FldInvalid:
+  case FldClass:
+  case FldConditional:
+  case FldDisplay:
+  case FldFloat:
+  case FldForward:
+  case FldIndex:
+  case FldNumericBin5:
+  case FldNumericBinary:
+  case FldPacked:
+  case FldPointer:
+  case FldSwitch:
+    return false;
+  }
+  cbl_internal_error( "%s:%d: invalid %<symbol_type_t%> %d",
+                      __func__, __LINE__, field->type );
+  return false;
 }
 
 bool

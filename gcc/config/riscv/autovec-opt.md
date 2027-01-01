@@ -368,7 +368,7 @@
           (any_fix:<VCONVERT>
             (match_operand:V_VLSF 2 "register_operand"))
           (match_operand:<VCONVERT> 3 "register_operand")))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
@@ -410,7 +410,7 @@
 	  (any_fix:VWCONVERTI
 	    (match_operand:<VNCONVERT> 2 "register_operand"))
           (match_operand:VWCONVERTI 3 "register_operand")))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
@@ -452,7 +452,7 @@
           (any_fix:<VNCONVERT>
             (match_operand:V_VLSF 2 "register_operand"))
           (match_operand:<VNCONVERT> 3 "register_operand")))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
@@ -693,19 +693,22 @@
 	       (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")]
 	      UNSPEC_VABD))
 	  (match_operand:VWEXTI_HS 3 "register_operand" "0")))]
-  "TARGET_ZVABD && can_create_pseudo_p ()"
+  "(TARGET_ZVABD || TARGET_XXTVCODER) && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
 {
   rtx ops[] = {operands[0], operands[3], operands[1], operands[2]};
-  riscv_vector::emit_vlmax_insn (CODE_FOR_pred_widen_abd_plus<su><mode>,
+  insn_code icode = TARGET_ZVABD ? CODE_FOR_pred_widen_abd_plus<su><mode>
+				 : CODE_FOR_xt_pred_vcoder_vwaba<u><mode>;
+  riscv_vector::emit_vlmax_insn (icode,
 				 riscv_vector::WIDEN_TERNARY_OP, ops);
   DONE;
 }
 [(set_attr "type" "viwalu")])
 
-;; have this since we don't canonicalize the plus in the presence of an unspec.
+;; although it seems we always canonicalize the plus even though in the presence
+;; of an unspec, leaving it in place in case
 (define_insn_and_split "*vwabda_right<su><mode>"
   [(set (match_operand:VWEXTI_HS 0 "register_operand" "+&vr")
 	(plus:VWEXTI_HS
@@ -715,13 +718,36 @@
 	      [(match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")
 	       (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand" "vr")]
 	      UNSPEC_VABD))))]
-  "TARGET_ZVABD && can_create_pseudo_p ()"
+  "(TARGET_ZVABD || TARGET_XXTVCODER) && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
 {
   rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
-  riscv_vector::emit_vlmax_insn (CODE_FOR_pred_widen_abd_plus<su><mode>,
+  insn_code icode = TARGET_ZVABD ? CODE_FOR_pred_widen_abd_plus<su><mode>
+				 : CODE_FOR_xt_pred_vcoder_vwaba<u><mode>;
+  riscv_vector::emit_vlmax_insn (icode,
+				 riscv_vector::WIDEN_TERNARY_OP, ops);
+  DONE;
+}
+[(set_attr "type" "viwalu")])
+
+(define_insn_and_split "*vwabda<su><mode>"
+  [(set (match_operand:VWEXTI_D 0 "register_operand" "+&vr")
+	(plus:VWEXTI_D
+	  (zero_extend:VWEXTI_D
+	    (unspec:<V_DOUBLE_TRUNC>
+	      [(match_operand:<V_DOUBLE_TRUNC> 1 "register_operand" "vr")
+	       (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")]
+	      UNSPEC_VABD))
+	  (match_operand:VWEXTI_D 3 "register_operand" "0")))]
+  "TARGET_XXTVCODER && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+{
+  rtx ops[] = {operands[0], operands[3], operands[1], operands[2]};
+  riscv_vector::emit_vlmax_insn (CODE_FOR_xt_pred_vcoder_vwaba<u><mode>,
 				 riscv_vector::WIDEN_TERNARY_OP, ops);
   DONE;
 }
@@ -1536,38 +1562,6 @@
   }
   [(set_attr "type" "vmalu")])
 
-;; Optimization pattern for early break auto-vectorization
-;; vcond_mask_len (mask, ones, zeros, len, bias) + vlmax popcount
-;; -> non vlmax popcount (mask, len)
-(define_insn_and_split "*vcond_mask_len_popcount_<VB_VLS:mode><P:mode>"
-  [(set (match_operand:P 0 "register_operand")
-    (popcount:P
-     (unspec:VB_VLS [
-      (unspec:VB_VLS [
-       (match_operand:VB_VLS 1 "register_operand")
-       (match_operand:VB_VLS 2 "const_1_operand")
-       (match_operand:VB_VLS 3 "const_0_operand")
-       (match_operand 4 "autovec_length_operand")
-       (match_operand 5 "const_0_operand")] UNSPEC_SELECT_MASK)
-      (match_operand 6 "autovec_length_operand")
-      (const_int 1)
-      (reg:SI VL_REGNUM)
-      (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)))]
-  "TARGET_VECTOR
-   && can_create_pseudo_p ()
-   && riscv_vector::get_vector_mode (Pmode, GET_MODE_NUNITS (<VB_VLS:MODE>mode)).exists ()"
-  "#"
-  "&& 1"
-  [(const_int 0)]
-  {
-    riscv_vector::emit_nonvlmax_insn (
-	code_for_pred_popcount (<VB_VLS:MODE>mode, Pmode),
-	riscv_vector::CPOP_OP,
-	operands, operands[4]);
-    DONE;
-  }
-  [(set_attr "type" "vector")])
-
 ;; vzext.vf2 + vsll = vwsll.
 (define_insn_and_split "*vwsll_zext1_<mode>"
   [(set (match_operand:VWEXTI 0		    "register_operand"	   "=vr ")
@@ -1645,12 +1639,7 @@
   "&& 1"
   [(const_int 0)]
   {
-    rtx truncated = gen_reg_rtx (<V_QUAD_TRUNC>mode);
-    emit_insn (gen_trunc<mode><v_quad_trunc>2 (truncated, operands[2]));
-    operands[2] = truncated;
-
-    insn_code icode = code_for_pred_vwsll (<V_DOUBLE_TRUNC>mode);
-    riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+    riscv_vector::expand_vwsll_trunc (operands[0], operands[1], operands[2]);
     DONE;
   }
   [(set_attr "type" "vwsll")])
@@ -1668,8 +1657,7 @@
   "&& 1"
   [(const_int 0)]
   {
-    insn_code icode = code_for_pred_vwsll (<V_DOUBLE_TRUNC>mode);
-    riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+    riscv_vector::expand_vwsll_trunc (operands[0], operands[1], operands[2]);
     DONE;
   }
   [(set_attr "type" "vwsll")])
@@ -1686,9 +1674,7 @@
   "&& 1"
   [(const_int 0)]
   {
-    operands[2] = gen_lowpart (Pmode, operands[2]);
-    insn_code icode = code_for_pred_vwsll_scalar (<V_DOUBLE_TRUNC>mode);
-    riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+    riscv_vector::expand_vwsll_trunc (operands[0], operands[1], operands[2]);
     DONE;
   }
   [(set_attr "type" "vwsll")])

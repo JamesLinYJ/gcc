@@ -787,18 +787,23 @@ c_parser_gimple_statement (gimple_parser &parser, gimple_seq *seq)
   tree arg = NULL_TREE;
   auto_vec<tree> vargs;
 
+  loc = c_parser_peek_token (parser)->location;
   lhs = c_parser_gimple_unary_expression (parser);
-  loc = EXPR_LOCATION (lhs.value);
   rhs.set_error ();
+
+  /* The parser already reported the error in an invalid statement.  */
+  if (c_parser_next_token_is (parser, CPP_SEMICOLON)
+      && lhs.value == error_mark_node)
+    return;
 
   /* GIMPLE call statement without LHS.  */
   if (c_parser_next_token_is (parser, CPP_SEMICOLON)
       && TREE_CODE (lhs.value) == CALL_EXPR)
     {
-      gimple *call;
-      call = gimple_build_call_from_tree (lhs.value, NULL);
+      auto *call = gimple_build_call_from_tree (lhs.value, NULL);
       gimple_seq_add_stmt_without_update (seq, call);
       gimple_set_location (call, loc);
+      notice_special_calls (call);
       return;
     }
 
@@ -944,10 +949,11 @@ c_parser_gimple_statement (gimple_parser &parser, gimple_seq *seq)
       rhs = c_parser_gimple_unary_expression (parser);
       if (rhs.value != error_mark_node)
 	{
-	  gimple *call = gimple_build_call_from_tree (rhs.value, NULL);
+	  auto *call = gimple_build_call_from_tree (rhs.value, NULL);
 	  gimple_call_set_lhs (call, lhs.value);
 	  gimple_seq_add_stmt_without_update (seq, call);
 	  gimple_set_location (call, loc);
+	  notice_special_calls (call);
 	}
       return;
     }
@@ -1439,7 +1445,9 @@ c_parser_gimple_call_internal (gimple_parser &parser)
       c_parser_skip_until_found (parser, CPP_CLOSE_PAREN, "expected %<)%>");
       if (ifn == IFN_LAST)
 	error_at (loc, "unknown internal function %qE", id);
-      else
+      else if (!exprlist.contains (error_mark_node)
+	       && check_internal_fn_args (loc, ifn, exprlist.length (),
+					  exprlist.address ()))
 	{
 	  expr.value = build_call_expr_internal_loc_array
 	    (loc, ifn, void_type_node, exprlist.length (),
@@ -1837,7 +1845,8 @@ c_parser_gimple_postfix_expression (gimple_parser &parser, tree ret_type)
 		  if (VECTOR_TYPE_P (type)
 		      && !c_parser_next_token_is (parser, CPP_CLOSE_BRACE))
 		    {
-		      vec_alloc (v, TYPE_VECTOR_SUBPARTS (type).to_constant ());
+		      vec_alloc (v, constant_lower_bound (
+				      TYPE_VECTOR_SUBPARTS (type)));
 		      do
 			{
 			  tree val

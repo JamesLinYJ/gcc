@@ -347,7 +347,8 @@ th_mempair_save_regs (rtx operands[4])
   rtx set1 = gen_rtx_SET (operands[0], operands[1]);
   rtx set2 = gen_rtx_SET (operands[2], operands[3]);
   rtx dwarf = gen_rtx_SEQUENCE (VOIDmode, rtvec_alloc (2));
-  rtx insn = emit_insn (gen_rtx_PARALLEL (VOIDmode, gen_rtvec (2, set1, set2)));
+  rtx_insn *insn = emit_insn (gen_rtx_PARALLEL (VOIDmode,
+						gen_rtvec (2, set1, set2)));
   RTX_FRAME_RELATED_P (insn) = 1;
 
   XVECEXP (dwarf, 0, 0) = copy_rtx (set1);
@@ -365,7 +366,8 @@ th_mempair_restore_regs (rtx operands[4])
 {
   rtx set1 = gen_rtx_SET (operands[0], operands[1]);
   rtx set2 = gen_rtx_SET (operands[2], operands[3]);
-  rtx insn = emit_insn (gen_rtx_PARALLEL (VOIDmode, gen_rtvec (2, set1, set2)));
+  rtx_insn *insn = emit_insn (gen_rtx_PARALLEL (VOIDmode,
+						gen_rtvec (2, set1, set2)));
   RTX_FRAME_RELATED_P (insn) = 1;
   add_reg_note (insn, REG_CFA_RESTORE, operands[0]);
   add_reg_note (insn, REG_CFA_RESTORE, operands[2]);
@@ -640,15 +642,14 @@ th_memidx_classify_address_index (struct riscv_address_info *info, rtx x,
       shift = 0;
       offset = offset;
     }
-  /* (any_extend:DI (reg:SI)) */
+  /* A full-width index does not sign-extend its low word.  Only
+     zero extension can be folded into the indexed instruction.  */
   else if (TARGET_64BIT
-	   && (GET_CODE (offset) == SIGN_EXTEND
-	       || GET_CODE (offset) == ZERO_EXTEND)
+	   && GET_CODE (offset) == ZERO_EXTEND
 	   && GET_MODE (offset) == DImode
 	   && GET_MODE (XEXP (offset, 0)) == SImode)
     {
-      type = (GET_CODE (offset) == SIGN_EXTEND)
-	     ? ADDRESS_REG_REG : ADDRESS_REG_UREG;
+      type = ADDRESS_REG_UREG;
       shift = 0;
       offset = XEXP (offset, 0);
     }
@@ -665,21 +666,21 @@ th_memidx_classify_address_index (struct riscv_address_info *info, rtx x,
       shift = exact_log2 (INTVAL (XEXP (offset, 1)));
       offset = XEXP (offset, 0);
     }
-  /* (mult:DI (any_extend:DI (reg:SI)) (const_int scale)) */
+  /* (mult:DI (zero_extend:DI (reg:SI)) (const_int scale)) */
   else if (TARGET_64BIT
 	   && GET_CODE (offset) == MULT
 	   && GET_MODE (offset) == DImode
-	   && (GET_CODE (XEXP (offset, 0)) == SIGN_EXTEND
-	       || GET_CODE (XEXP (offset, 0)) == ZERO_EXTEND)
+	   && GET_CODE (XEXP (offset, 0)) == ZERO_EXTEND
 	   && GET_MODE (XEXP (offset, 0)) == DImode
 	   && REG_P (XEXP (XEXP (offset, 0), 0))
 	   && GET_MODE (XEXP (XEXP (offset, 0), 0)) == SImode
-	   && CONST_INT_P (XEXP (offset, 1)))
+	   && CONST_INT_P (XEXP (offset, 1))
+	   && pow2p_hwi (INTVAL (XEXP (offset, 1)))
+	   && IN_RANGE (exact_log2 (INTVAL (XEXP (offset, 1))), 1, 3))
     {
-      type = (GET_CODE (XEXP (offset, 0)) == SIGN_EXTEND)
-	     ? ADDRESS_REG_REG : ADDRESS_REG_UREG;
-      shift = exact_log2 (INTVAL (offset));
-      offset = XEXP (XEXP (x, 0), 0);
+      type = ADDRESS_REG_UREG;
+      shift = exact_log2 (INTVAL (XEXP (offset, 1)));
+      offset = XEXP (XEXP (offset, 0), 0);
     }
   /* (ashift:X (reg:X) (const_int shift)) */
   else if (GET_CODE (offset) == ASHIFT
@@ -693,19 +694,17 @@ th_memidx_classify_address_index (struct riscv_address_info *info, rtx x,
       shift = INTVAL (XEXP (offset, 1));
       offset = XEXP (offset, 0);
     }
-  /* (ashift:DI (any_extend:DI (reg:SI)) (const_int shift)) */
+  /* (ashift:DI (zero_extend:DI (reg:SI)) (const_int shift)) */
   else if (TARGET_64BIT
 	   && GET_CODE (offset) == ASHIFT
 	   && GET_MODE (offset) == DImode
-	   && (GET_CODE (XEXP (offset, 0)) == SIGN_EXTEND
-	       || GET_CODE (XEXP (offset, 0)) == ZERO_EXTEND)
+	   && GET_CODE (XEXP (offset, 0)) == ZERO_EXTEND
 	   && GET_MODE (XEXP (offset, 0)) == DImode
 	   && GET_MODE (XEXP (XEXP (offset, 0), 0)) == SImode
 	   && CONST_INT_P (XEXP (offset, 1))
 	   && IN_RANGE (INTVAL (XEXP (offset, 1)), 0, 3))
     {
-      type = (GET_CODE (XEXP (offset, 0)) == SIGN_EXTEND)
-	     ? ADDRESS_REG_REG : ADDRESS_REG_UREG;
+      type = ADDRESS_REG_UREG;
       shift = INTVAL (XEXP (offset, 1));
       offset = XEXP (XEXP (offset, 0), 0);
     }
@@ -838,6 +837,16 @@ th_memidx_output_index (rtx dest, rtx src, machine_mode mode, bool load)
 static const char *
 th_fmemidx_output_index (rtx dest, rtx src, machine_mode mode, bool load)
 {
+  /* Integer-mode values can also reside in FPRs.  */
+  machine_mode fmode = mode;
+  if (mode == SImode)
+    fmode = SFmode;
+  else if (mode == DImode)
+    fmode = DFmode;
+
+  if (!TARGET_XTHEADFMEMIDX || !is_fmemidx_mode (fmode))
+    return NULL;
+
   struct riscv_address_info info;
   char format[24];
   rtx output_operands[2];
@@ -918,15 +927,14 @@ th_output_move (rtx dest, rtx src)
 
   if (dest_code == REG && src_code == MEM)
     {
-      if (GET_MODE_CLASS (mode) == MODE_INT
-	  || (GET_MODE_CLASS (mode) == MODE_FLOAT && GP_REG_P (REGNO (dest))))
+      if (GP_REG_P (REGNO (dest)))
 	{
 	  if ((insn = th_memidx_output_index (dest, src, mode, true)))
 	    return insn;
 	  if ((insn = th_memidx_output_modify (dest, src, mode, true)))
 	    return insn;
 	}
-      else if (GET_MODE_CLASS (mode) == MODE_FLOAT && HARDFP_REG_P (REGNO (dest)))
+      else if (HARDFP_REG_P (REGNO (dest)))
 	{
 	  if ((insn = th_fmemidx_output_index (dest, src, mode, true)))
 	    return insn;
@@ -934,16 +942,14 @@ th_output_move (rtx dest, rtx src)
     }
   else if (dest_code == MEM && (src_code == REG || src == CONST0_RTX (mode)))
     {
-      if (GET_MODE_CLASS (mode) == MODE_INT
-	  || src == CONST0_RTX (mode)
-	  || (GET_MODE_CLASS (mode) == MODE_FLOAT && GP_REG_P (REGNO (src))))
+      if (src == CONST0_RTX (mode) || GP_REG_P (REGNO (src)))
 	{
 	  if ((insn = th_memidx_output_index (dest, src, mode, false)))
 	    return insn;
 	  if ((insn = th_memidx_output_modify (dest, src, mode, false)))
 	    return insn;
 	}
-      else if (GET_MODE_CLASS (mode) == MODE_FLOAT && HARDFP_REG_P (REGNO (src)))
+      else if (HARDFP_REG_P (REGNO (src)))
 	{
 	  if ((insn = th_fmemidx_output_index (dest, src, mode, false)))
 	    return insn;
@@ -1152,8 +1158,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
 	      get_attr_type (current_output_insn) == TYPE_VFCVTFTOI
 		? fputs ("th.vfcvt.xu.f.v", asm_out_file)
 		: fputs ("th.vfcvt.f.xu.v", asm_out_file);
-	      if (strstr (p, ".rtz") || strstr (p, ".rod"))
-		return p + 16;
 	      return p + 12;
 	    }
 	  else
@@ -1161,8 +1165,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
 	      get_attr_type (current_output_insn) == TYPE_VFCVTFTOI
 		? fputs ("th.vfcvt.x.f.v", asm_out_file)
 		: fputs ("th.vfcvt.f.x.v", asm_out_file);
-	      if (strstr (p, ".rtz") || strstr (p, ".rod"))
-		return p + 15;
 	      return p + 11;
 	    }
 	}
@@ -1175,8 +1177,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
 	      get_attr_type (current_output_insn) == TYPE_VFWCVTFTOI
 		? fputs ("th.vfwcvt.xu.f.v", asm_out_file)
 		: fputs ("th.vfwcvt.f.xu.v", asm_out_file);
-	      if (strstr (p, ".rtz") || strstr (p, ".rod"))
-		return p + 17;
 	      return p + 13;
 	    }
 	  else
@@ -1184,8 +1184,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
 	      get_attr_type (current_output_insn) == TYPE_VFWCVTFTOI
 		? fputs ("th.vfwcvt.x.f.v", asm_out_file)
 		: fputs ("th.vfwcvt.f.x.v", asm_out_file);
-	      if (strstr (p, ".rtz") || strstr (p, ".rod"))
-		return p + 16;
 	      return p + 12;
 	    }
 	}
@@ -1198,8 +1196,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
 	      get_attr_type (current_output_insn) == TYPE_VFNCVTFTOI
 		? fputs ("th.vfncvt.xu.f.v", asm_out_file)
 		: fputs ("th.vfncvt.f.xu.v", asm_out_file);
-	      if (strstr (p, ".rtz") || strstr (p, ".rod"))
-		return p + 17;
 	      return p + 13;
 	    }
 	  else
@@ -1207,8 +1203,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
 	      get_attr_type (current_output_insn) == TYPE_VFNCVTFTOI
 		? fputs ("th.vfncvt.x.f.v", asm_out_file)
 		: fputs ("th.vfncvt.f.x.v", asm_out_file);
-	      if (strstr (p, ".rtz") || strstr (p, ".rod"))
-		return p + 16;
 	      return p + 12;
 	    }
 	}
@@ -1216,8 +1210,6 @@ th_asm_output_opcode (FILE *asm_out_file, const char *p)
       if (get_attr_type (current_output_insn) == TYPE_VFNCVTFTOF)
 	{
 	  fputs ("th.vfncvt.f.f.v", asm_out_file);
-	  if (strstr (p, ".rtz") || strstr (p, ".rod"))
-	    return p + 16;
 	  return p + 12;
 	}
 

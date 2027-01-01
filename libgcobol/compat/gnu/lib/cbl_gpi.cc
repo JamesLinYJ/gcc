@@ -39,8 +39,13 @@
 
 struct gpi_priv
   {
-  gpi_priv(const std::string &name) : name(name){}
-  std::string name;
+  gpi_priv(const std::vector<std::string> &callstack) :
+    callstack(callstack),
+    it(this->callstack.crbegin())
+    {
+    }
+  const std::vector<std::string> callstack;
+  std::vector<std::string>::const_reverse_iterator it;
   };
 
 /* From the COBOL side, we add no padding bytes at all for groups. */
@@ -98,13 +103,14 @@ enum cbl_backtrace_flags
   CBL_BACKTRACE_DATA31      = 1 << 24
   };
 
-static std::string
-getlastprog()
+extern "C" const std::vector<std::string> &__gg__get_module_names();
+
+static std::vector<std::string>
+callstack()
   {
-  const std::vector<std::string> &__gg__get_module_names(),
-    &names = __gg__get_module_names();
+  const std::vector<std::string> &names = __gg__get_module_names();
   const char *s = NULL;
-  std::string ret;
+  std::vector<std::string> ret;
 
   for (const auto &name : names)
     {
@@ -113,50 +119,59 @@ getlastprog()
     const char *cname = name.c_str() + 1;
 
     if (strcasecmp(cname, "CBL_GET_PROGRAM_INFO"))
-      s = cname;
+      ret.push_back(cname);
     else
       break;
     }
 
-  if (s)
-    ret = s;
-
   return ret;
   }
 
-static void
-setbasename(const std::string &src, const gpi_param_t &p, char *dst, unsigned n)
+static int16_t
+setbasename(const std::string &src, const gpi_param_t &p, char *dst,
+  unsigned *buflen)
   {
-  strncpy(dst, src.c_str(), n);
+  int r = snprintf(NULL, 0, "%s", src.c_str());
 
-  if (n)
+  if (r < 0 || !dst || !buflen)
+    return 1009;
+  else if (r >= *buflen)
     {
-    dst[n - 1] = '\0';
+      *buflen = r + 1;
+      return 1013;
+    }
+  else
+    {
+    *buflen = snprintf(dst, *buflen, "%s", src.c_str());
 
     if (!(p.flags & GPI_PARAM_NULL_TERM))
       dst[strlen(dst)] = ' ';
     }
+
+  return 0;
   }
 
 int16_t
-cbl_gpi_cur_status(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_cur_status(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
-  std::string prog = getlastprog();
+  int16_t ret;
+  std::vector<std::string> cs = callstack();
 
-  if (prog.empty())
-    return -1;
+  if (cs.empty())
+    return 1011;
   else if (params.flags & GPI_PARAM_RET_BASENAME)
-    setbasename(prog, params, buf.basename, buflen);
+    if ((ret = setbasename(cs.back(), params, buf.basename, buflen)))
+      return ret;
 
   if (params.flags & GPI_PARAM_RET_HANDLE)
-    params.handle = new gpi_priv(prog);
+    params.handle = new gpi_priv(cs);
 
   /* TODO: set status bits */
   return 0;
   }
 
 int16_t
-cbl_gpi_named_status(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_named_status(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   /* TODO: how are we supposed to return for a "named program"
    * if no name is given?*/
@@ -165,76 +180,86 @@ cbl_gpi_named_status(gpi_param_t &params, union retbuf buf, unsigned buflen)
   }
 
 int16_t
-cbl_gpi_handle_status(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_parent_status(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
-  const gpi_priv *prv = static_cast<const struct gpi_priv *>(params.handle);
+  int16_t ret;
+  gpi_priv *prv = params.handle;
 
-  if (params.flags & GPI_PARAM_RET_BASENAME)
-    setbasename(prv->name.c_str(), params, buf.basename, buflen);
+  if (!prv)
+    return 1001;
+  else if (prv->it + 1 >= prv->callstack.crend())
+    return 500;
+  else if (params.flags & GPI_PARAM_RET_BASENAME)
+    if ((ret = setbasename(*++prv->it, params, buf.basename, buflen)))
+      return ret;
 
   /* TODO: set status bits */
   return 0;
   }
 
 int16_t
-cbl_gpi_close_handle(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_close_handle(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
-  delete static_cast<gpi_priv *>(params.handle);
+  if (!params.handle)
+    return 1001;
+
+  delete params.handle;
   /* TODO: set status bits */
   return 0;
   }
 
 int16_t
-cbl_gpi_first_ep(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_first_ep(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 int16_t
-cbl_gpi_next_ep(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_next_ep(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 int16_t
-cbl_gpi_cancel_search_ep(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_cancel_search_ep(gpi_param_t &params, union retbuf buf,
+  unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 int16_t
-cbl_gpi_prg_name(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_prg_name(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 int16_t
-cbl_gpi_nargs(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_nargs(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 int16_t
-cbl_gpi_reserved(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_reserved(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 int16_t
-cbl_gpi_path_prg_name(gpi_param_t &params, union retbuf buf, unsigned buflen)
+cbl_gpi_path_prg_name(gpi_param_t &params, union retbuf buf, unsigned *buflen)
   {
   fprintf(stderr, "%s: TODO\n", __func__);
   return -1;
   }
 
 typedef int16_t (*gpi_func_t)(gpi_param_t &params, union retbuf buf,
-  unsigned buflen);
+  unsigned *buflen);
 
 static const struct func
   {
@@ -254,7 +279,7 @@ static const struct func
     },
 
     {
-    cbl_gpi_handle_status,
+    cbl_gpi_parent_status,
     GPI_PARAM_RET_BASENAME | GPI_PARAM_RET_PRGATTR | GPI_PARAM_NULL_TERM
       | GPI_PARAM_ALL_PROG,
     GPI_PARAM_RET_HANDLE
@@ -320,17 +345,9 @@ static int checkflags(uint32_t fn, uint32_t flags)
     if (flags & mask)
       {
       if (!(f.accept & mask) && !(f.ignore & mask))
-        {
-        fprintf(stderr, "bit %" PRIu32 " not allowed for function %" PRIu32
-          "\n", i, fn);
         return -1;
-        }
       else if (f.unimplemented & mask)
-        {
-        fprintf(stderr, "bit %" PRIu32 " unimplemented for function %" PRIu32
-          "\n", i, fn);
         return -1;
-        }
       }
     }
 
@@ -338,27 +355,14 @@ static int checkflags(uint32_t fn, uint32_t flags)
   }
 
 extern "C"
-int16_t cbl_gpi(uint32_t fn, struct gpi_param_t &params, union retbuf buf,
+int16_t cbl_gpi(uint32_t fn, struct gpi_param_t *params, union retbuf buf,
   uint32_t *buflen)
   {
-  if (fn >= sizeof funcs / sizeof *funcs)
-    {
-    fprintf(stderr, "invalid function number %u\n", fn);
-    return -1;
-    }
+  if (fn >= sizeof funcs / sizeof *funcs
+      || !params
+      || params->size != sizeof *params
+      || checkflags(fn, params->flags))
+    return 1009;
 
-  if (params.size != sizeof params)
-    {
-    fprintf(stderr, "invalid cblte-gpi-size, expected %zu, got %u\n",
-      sizeof params, params.size);
-    assert(params.size == sizeof params);
-    }
-
-  if (checkflags(fn, params.flags))
-    {
-    fprintf(stderr, "invalid bits\n");
-    return -1;
-    }
-
-  return funcs[fn].func(params, buf, *buflen);
+  return funcs[fn].func(*params, buf, buflen);
   }

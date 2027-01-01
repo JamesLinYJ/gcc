@@ -2494,6 +2494,10 @@ static void
 find_derived_types (gfc_symbol *sym, gfc_symtree *st, const char *name,
 		    bool contained, bool stash)
 {
+  /* Visit in order so that the result does not depend on the tree shape.  */
+  if (st->left)
+    find_derived_types (sym, st->left, name, contained, stash);
+
   if (st->n.sym && st->n.sym->attr.flavor == FL_DERIVED
       && !st->n.sym->attr.is_class
       && ((contained && st->n.sym->attr.use_assoc) || !contained)
@@ -2513,9 +2517,6 @@ find_derived_types (gfc_symbol *sym, gfc_symtree *st, const char *name,
 	}
     }
 
-  if (st->left)
-    find_derived_types (sym, st->left, name, contained, stash);
-
   if (st->right)
     find_derived_types (sym, st->right, name, contained, stash);
 }
@@ -2525,7 +2526,8 @@ gfc_find_derived_types (gfc_symbol *sym, gfc_namespace *ns,
 			const char *name, bool stash)
 {
   gfc_namespace *encompassing = NULL;
-  gcc_assert (sym->assoc);
+  if (sym->assoc == NULL)
+    return 0;
 
   cts = 0;
   while (ns->parent)
@@ -3321,7 +3323,8 @@ gfc_free_symbol (gfc_symbol *&sym)
      is kept by the pdt_template and are freed with its f2k_derived.  */
   if (!sym->attr.pdt_type)
     gfc_free_namespace (sym->f2k_derived);
-  else if (sym->f2k_derived && sym->f2k_derived->finalizers)
+  else if (sym->f2k_derived && (sym->f2k_derived->finalizers
+				|| sym->template_sym))
     {
       gfc_finalizer *p, *q = NULL;
       for (p = sym->f2k_derived->finalizers; p; p = q)
@@ -5029,6 +5032,7 @@ gen_special_c_interop_ptr (gfc_symbol *tmp_sym, gfc_symtree *dt_symtree)
   /* Set the c_address field of c_null_ptr and c_null_funptr to
      the value of NULL.	 */
   tmp_sym->value = gfc_get_expr ();
+  tmp_sym->value->where = gfc_current_locus;
   tmp_sym->value->expr_type = EXPR_STRUCTURE;
   tmp_sym->value->ts.type = BT_DERIVED;
   tmp_sym->value->ts.f90_type = BT_VOID;
@@ -5619,6 +5623,9 @@ gfc_type_compatible (gfc_typespec *ts1, gfc_typespec *ts2)
   if (ts1->type == BT_BOZ || ts2->type == BT_BOZ)
     return false;
 
+  if (ts1->type == BT_HOLLERITH || ts2->type == BT_HOLLERITH)
+    return false;
+
   if (is_class1
       && ts1->u.derived->components
       && ((ts1->u.derived->attr.is_class
@@ -5714,16 +5721,24 @@ gfc_dummy_requires_direct_arg (gfc_symbol *sym)
 {
   return sym->attr.dummy
 	 && sym->attr.target
-	 && sym->attr.dimension
 	 && !sym->attr.value
 	 && !sym->attr.contiguous
-	 && !sym->attr.pointer
-	 && !sym->attr.allocatable
-	 && sym->ts.type != BT_CLASS
+	 && !IS_POINTER (sym)
 	 && sym->ts.type != BT_ASSUMED
-	 && sym->as
-	 && (sym->as->type == AS_ASSUMED_SHAPE
-	     || sym->as->type == AS_ASSUMED_RANK);
+	 && ((sym->ts.type == BT_CLASS
+	      && sym->ts.u.derived->attr.is_class
+	      && CLASS_DATA (sym)->attr.dimension
+	      && !CLASS_DATA (sym)->attr.allocatable
+	      && CLASS_DATA (sym)->as
+	      && (CLASS_DATA (sym)->as->type == AS_ASSUMED_SHAPE
+		  || CLASS_DATA (sym)->as->type == AS_ASSUMED_RANK))
+	     || (!(sym->ts.type == BT_CLASS
+		   && sym->ts.u.derived->attr.is_class)
+		 && sym->attr.dimension
+		 && !sym->attr.allocatable
+		 && sym->as
+		 && (sym->as->type == AS_ASSUMED_SHAPE
+		     || sym->as->type == AS_ASSUMED_RANK)));
 }
 
 

@@ -766,6 +766,7 @@ dump_type (cxx_pretty_printer *pp, tree t, int flags)
     case COMPLEX_TYPE:
     case VECTOR_TYPE:
     case FIXED_POINT_TYPE:
+    case BITINT_TYPE:
       pp_type_specifier_seq (pp, t);
       break;
 
@@ -1148,6 +1149,7 @@ dump_type_prefix (cxx_pretty_printer *pp, tree t, int flags)
     case NULLPTR_TYPE:
     case PACK_INDEX_TYPE:
     case SPLICE_SCOPE:
+    case BITINT_TYPE:
       dump_type (pp, t, flags);
       pp->set_padding (pp_before);
       break;
@@ -1282,6 +1284,7 @@ dump_type_suffix (cxx_pretty_printer *pp, tree t, int flags)
     case NULLPTR_TYPE:
     case PACK_INDEX_TYPE:
     case SPLICE_SCOPE:
+    case BITINT_TYPE:
       break;
 
     default:
@@ -1913,7 +1916,7 @@ dump_lambda_function (cxx_pretty_printer *pp,
       pp_c_ws_string (pp, "static");
     }
   else if (!(TYPE_QUALS (class_of_this_parm (TREE_TYPE (fn)))
-	     & TYPE_QUAL_CONST))
+	     .has (TYPE_QUAL_CONST)))
     {
       pp->set_padding (pp_before);
       pp_c_ws_string (pp, "mutable");
@@ -2472,8 +2475,23 @@ dump_expr (cxx_pretty_printer *pp, tree t, int flags)
 	pp_cxx_ws_string (pp, M_("<unknown>"));
       break;
 
-    case VOID_CST:
     case INTEGER_CST:
+      if (TYPE_PTRDATAMEM_P (TREE_TYPE (t)) && integer_all_onesp (t))
+	{
+	  /* OFFSET_TYPE -1 is a null pointer to member.  */
+	  if (flags & TFF_EXPR_IN_PARENS)
+	    pp_cxx_left_paren (pp);
+	  pp_cxx_left_paren (pp);
+	  dump_type (pp, TREE_TYPE (t), flags);
+	  pp_cxx_right_paren (pp);
+	  pp->constant (cxx_dialect < cxx11 ? null_pointer_node : nullptr_node);
+	  if (flags & TFF_EXPR_IN_PARENS)
+	    pp_cxx_right_paren (pp);
+	  break;
+	}
+      /* FALLTHRU */
+
+    case VOID_CST:
     case REAL_CST:
     case STRING_CST:
     case COMPLEX_CST:
@@ -3158,6 +3176,7 @@ dump_expr (cxx_pretty_printer *pp, tree t, int flags)
     case COMPLEX_TYPE:
     case VECTOR_TYPE:
     case DECLTYPE_TYPE:
+    case BITINT_TYPE:
       pp_type_specifier_seq (pp, t);
       break;
 
@@ -3507,6 +3526,10 @@ dump_expr (cxx_pretty_printer *pp, tree t, int flags)
       }
 
     case SPLICE_EXPR:
+      /* FIXME We should call pp_cxx_splice_expr but that calls
+	 pp->expression which doesn't handle what dump_expr handles.  */
+      if (SPLICE_EXPR_TEMPLATE_P (t))
+	pp_cxx_ws_string (pp, "template");
       pp_cxx_ws_string (pp, "[:");
       pp_cxx_whitespace (pp);
       dump_expr (pp, TREE_OPERAND (t, 0), flags);

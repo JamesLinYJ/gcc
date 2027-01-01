@@ -587,6 +587,7 @@ can_inline_edge_by_limits_p (struct cgraph_edge *e, int flags)
          we cannot inline in these cases for correctness reason.
 	 Not even for always_inline declared functions.  */
      else if (check_match (flag_wrapv)
+	      || check_match (flag_wrapv_pointer)
 	      || check_match (flag_trapv)
 	      || check_match (flag_pcc_struct_return)
 	      || check_maybe_down (optimize_debug)
@@ -1033,7 +1034,8 @@ want_inline_small_function_p (struct cgraph_edge *e, bool report)
       bool apply_hints = (hints & (INLINE_HINT_indirect_call
 				   | INLINE_HINT_known_hot
 				   | INLINE_HINT_loop_iterations
-				   | INLINE_HINT_loop_stride));
+				   | INLINE_HINT_loop_stride
+				   | INLINE_HINT_loop_not_looping));
       bool apply_hints2 = (hints & INLINE_HINT_builtin_constant_p);
 
       if (growth <= opt_for_fn (to->decl,
@@ -1492,7 +1494,8 @@ edge_badness (struct cgraph_edge *edge, bool dump)
     badness = badness.shift (badness > 0 ? 4 : -4);
   if ((hints & (INLINE_HINT_indirect_call
 		| INLINE_HINT_loop_iterations
-		| INLINE_HINT_loop_stride))
+		| INLINE_HINT_loop_stride
+		| INLINE_HINT_loop_not_looping))
       || callee_info->growth <= 0)
     badness = badness.shift (badness > 0 ? -2 : 2);
   if (hints & INLINE_HINT_builtin_constant_p)

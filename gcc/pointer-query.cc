@@ -110,6 +110,67 @@ get_offset_range (tree x, gimple *stmt, offset_int r[2], range_query *rvals)
   return true;
 }
 
+/* If CALL returns one of its arguments (possibly adjusted by an offset when
+   *ADJUSTED_P is set, or NULL when *MAYBE_NULL_P is set), store the 0-based
+   argument index into *ARG_NO and return true.  Use existing fnspec when
+   available, and special-case well-known C string/memory builtins.  */
+
+bool
+gimple_call_return_arg_index (const gcall *call, unsigned int *arg_no,
+			      bool *maybe_null_p, bool *adjusted_p)
+{
+  unsigned int arg = 0;
+  bool maybe_null = false;
+  bool adjusted = false;
+
+  attr_fnspec fnspec = gimple_call_fnspec (call);
+  if (fnspec.known_p () && fnspec.returns_arg (&arg))
+    ;
+  else if (gimple_call_builtin_p (call, BUILT_IN_NORMAL))
+    {
+      switch (DECL_FUNCTION_CODE (gimple_call_fndecl (call)))
+	{
+	case BUILT_IN_STPCPY:
+	case BUILT_IN_STPCPY_CHK:
+	case BUILT_IN_MEMPCPY:
+	case BUILT_IN_MEMPCPY_CHK:
+	case BUILT_IN_STPNCPY:
+	case BUILT_IN_STPNCPY_CHK:
+	  arg = 0;
+	  adjusted = true;
+	  break;
+
+	case BUILT_IN_INDEX:
+	case BUILT_IN_RINDEX:
+	case BUILT_IN_STRCHR:
+	case BUILT_IN_STRRCHR:
+	case BUILT_IN_MEMCHR:
+	case BUILT_IN_STRSTR:
+	case BUILT_IN_STRPBRK:
+	  arg = 0;
+	  maybe_null = true;
+	  adjusted = true;
+	  break;
+
+	default:
+	  return false;
+	}
+    }
+  else
+    return false;
+
+  if (arg >= gimple_call_num_args (call))
+    return false;
+
+  if (arg_no)
+    *arg_no = arg;
+  if (maybe_null_p)
+    *maybe_null_p = maybe_null;
+  if (adjusted_p)
+    *adjusted_p = adjusted;
+  return true;
+}
+
 /* Return the argument that the call STMT to a built-in function returns
    or null if it doesn't.  On success, set OFFRNG[] to the range of offsets
    from the argument reflected in the value returned by the built-in if it
@@ -126,24 +187,114 @@ gimple_call_return_array (gimple *stmt, offset_int offrng[2], bool *past_end,
      a past-the-end pointer.  */
   *past_end = false;
 
-  {
-    /* Check for attribute fn spec to see if the function returns one
-       of its arguments.  */
-    attr_fnspec fnspec = gimple_call_fnspec (as_a <gcall *>(stmt));
-    unsigned int argno;
-    if (fnspec.returns_arg (&argno))
-      {
-	/* Functions return the first argument (not a range).  */
-	offrng[0] = offrng[1] = 0;
-	return gimple_call_arg (stmt, argno);
-      }
-  }
+  gcall *call = as_a <gcall *> (stmt);
+  unsigned int argno;
+  bool adjusted = false;
+  if (gimple_call_return_arg_index (call, &argno, nullptr, &adjusted))
+    {
+      if (!adjusted)
+	{
+	  /* Function returns the argument unmodified (not a range).  */
+	  offrng[0] = offrng[1] = 0;
+	  return gimple_call_arg (call, argno);
+	}
 
-  if (gimple_call_num_args (stmt) < 1)
+      switch (DECL_FUNCTION_CODE (gimple_call_fndecl (call)))
+	{
+	case BUILT_IN_MEMPCPY:
+	case BUILT_IN_MEMPCPY_CHK:
+	  {
+	    /* The returned pointer is in a range constrained by the smaller
+	       of the upper bound of the size argument and the source object
+	       size.  */
+	    offrng[0] = 0;
+	    offrng[1] = HOST_WIDE_INT_M1U;
+	    tree off = gimple_call_arg (call, 2);
+	    bool off_valid = get_offset_range (off, call, offrng, qry->rvals);
+	    if (!off_valid || offrng[0] != offrng[1])
+	      {
+		/* If the offset is either indeterminate or in some range,
+		   try to constrain its upper bound to at most the size
+		   of the source object.  */
+		access_ref aref;
+		tree src = gimple_call_arg (call, 1);
+		if (compute_objsize_r (src, call, false, 1, &aref, snlim, qry)
+		    && aref.sizrng[1] < offrng[1])
+		  offrng[1] = aref.sizrng[1];
+	      }
+
+	    /* Mempcpy may return a past-the-end pointer.  */
+	    *past_end = true;
+	    return gimple_call_arg (call, argno);
+	  }
+
+	case BUILT_IN_MEMCHR:
+	  {
+	    tree off = gimple_call_arg (call, 2);
+	    if (get_offset_range (off, call, offrng, qry->rvals))
+	      offrng[1] -= 1;
+	    else
+	      offrng[1] = HOST_WIDE_INT_M1U;
+
+	    offrng[0] = 0;
+	    return gimple_call_arg (call, argno);
+	  }
+
+	case BUILT_IN_STPCPY:
+	case BUILT_IN_STPCPY_CHK:
+	  {
+	    access_ref aref;
+	    tree src = gimple_call_arg (call, 1);
+	    if (compute_objsize_r (src, call, false, 1, &aref, snlim, qry))
+	      offrng[1] = aref.sizrng[1] - 1;
+	    else
+	      offrng[1] = HOST_WIDE_INT_M1U;
+
+	    offrng[0] = 0;
+	    return gimple_call_arg (call, argno);
+	  }
+
+	case BUILT_IN_STPNCPY:
+	case BUILT_IN_STPNCPY_CHK:
+	  {
+	    /* The returned pointer is in a range between the first argument
+	       and it plus the smaller of the upper bound of the size argument
+	       and the source object size.  */
+	    offrng[1] = HOST_WIDE_INT_M1U;
+	    tree off = gimple_call_arg (call, 2);
+	    if (!get_offset_range (off, call, offrng, qry->rvals)
+		|| offrng[0] != offrng[1])
+	      {
+		/* If the offset is either indeterminate or in some range,
+		   try to constrain its upper bound to at most the size
+		   of the source object.  */
+		access_ref aref;
+		tree src = gimple_call_arg (call, 1);
+		if (compute_objsize_r (src, call, false, 1, &aref, snlim, qry)
+		    && aref.sizrng[1] < offrng[1])
+		  offrng[1] = aref.sizrng[1];
+	      }
+
+	    /* When the source is the empty string the returned pointer is
+	       a copy of the argument.  Otherwise stpncpy can also return
+	       a past-the-end pointer.  */
+	    offrng[0] = 0;
+	    *past_end = true;
+	    return gimple_call_arg (call, argno);
+	  }
+
+	default:
+	  offrng[0] = 0;
+	  offrng[1] = HOST_WIDE_INT_M1U;
+	  return gimple_call_arg (call, argno);
+	}
+    }
+
+  if (gimple_call_num_args (call) < 1)
     return NULL_TREE;
 
-  tree fn = gimple_call_fndecl (stmt);
-  if (!gimple_call_builtin_p (stmt, BUILT_IN_NORMAL))
+  tree fn = gimple_call_fndecl (call);
+  if (!gimple_call_builtin_p (call, BUILT_IN_NORMAL))
     {
       /* See if this is a call to placement new.  */
       if (!fn
@@ -160,124 +311,12 @@ gimple_call_return_array (gimple *stmt, offset_int offrng[2], bool *past_end,
 	  && !id_equal (fname, "_ZnamPv"))   // array form
 	return NULL_TREE;
 
-      if (gimple_call_num_args (stmt) != 2)
+      if (gimple_call_num_args (call) != 2)
 	return NULL_TREE;
 
       /* Allocation functions return a pointer to the beginning.  */
       offrng[0] = offrng[1] = 0;
-      return gimple_call_arg (stmt, 1);
-    }
-
-  switch (DECL_FUNCTION_CODE (fn))
-    {
-    case BUILT_IN_MEMCPY:
-    case BUILT_IN_MEMCPY_CHK:
-    case BUILT_IN_MEMMOVE:
-    case BUILT_IN_MEMMOVE_CHK:
-    case BUILT_IN_MEMSET:
-    case BUILT_IN_STRCAT:
-    case BUILT_IN_STRCAT_CHK:
-    case BUILT_IN_STRCPY:
-    case BUILT_IN_STRCPY_CHK:
-    case BUILT_IN_STRNCAT:
-    case BUILT_IN_STRNCAT_CHK:
-    case BUILT_IN_STRNCPY:
-    case BUILT_IN_STRNCPY_CHK:
-      /* Functions return the first argument (not a range).  */
-      offrng[0] = offrng[1] = 0;
-      return gimple_call_arg (stmt, 0);
-
-    case BUILT_IN_MEMPCPY:
-    case BUILT_IN_MEMPCPY_CHK:
-      {
-	/* The returned pointer is in a range constrained by the smaller
-	   of the upper bound of the size argument and the source object
-	   size.  */
-	offrng[0] = 0;
-	offrng[1] = HOST_WIDE_INT_M1U;
-	tree off = gimple_call_arg (stmt, 2);
-	bool off_valid = get_offset_range (off, stmt, offrng, qry->rvals);
-	if (!off_valid || offrng[0] != offrng[1])
-	  {
-	    /* If the offset is either indeterminate or in some range,
-	       try to constrain its upper bound to at most the size
-	       of the source object.  */
-	    access_ref aref;
-	    tree src = gimple_call_arg (stmt, 1);
-	    if (compute_objsize_r (src, stmt, false, 1, &aref, snlim, qry)
-		&& aref.sizrng[1] < offrng[1])
-	      offrng[1] = aref.sizrng[1];
-	  }
-
-	/* Mempcpy may return a past-the-end pointer.  */
-	*past_end = true;
-	return gimple_call_arg (stmt, 0);
-      }
-
-    case BUILT_IN_MEMCHR:
-      {
-	tree off = gimple_call_arg (stmt, 2);
-	if (get_offset_range (off, stmt, offrng, qry->rvals))
-	  offrng[1] -= 1;
-	else
-	  offrng[1] = HOST_WIDE_INT_M1U;
-
-	offrng[0] = 0;
-	return gimple_call_arg (stmt, 0);
-      }
-
-    case BUILT_IN_STRCHR:
-    case BUILT_IN_STRRCHR:
-    case BUILT_IN_STRSTR:
-      offrng[0] = 0;
-      offrng[1] = HOST_WIDE_INT_M1U;
-      return gimple_call_arg (stmt, 0);
-
-    case BUILT_IN_STPCPY:
-    case BUILT_IN_STPCPY_CHK:
-      {
-	access_ref aref;
-	tree src = gimple_call_arg (stmt, 1);
-	if (compute_objsize_r (src, stmt, false, 1, &aref, snlim, qry))
-	  offrng[1] = aref.sizrng[1] - 1;
-	else
-	  offrng[1] = HOST_WIDE_INT_M1U;
-
-	offrng[0] = 0;
-	return gimple_call_arg (stmt, 0);
-      }
-
-    case BUILT_IN_STPNCPY:
-    case BUILT_IN_STPNCPY_CHK:
-      {
-	/* The returned pointer is in a range between the first argument
-	   and it plus the smaller of the upper bound of the size argument
-	   and the source object size.  */
-	offrng[1] = HOST_WIDE_INT_M1U;
-	tree off = gimple_call_arg (stmt, 2);
-	if (!get_offset_range (off, stmt, offrng, qry->rvals)
-	    || offrng[0] != offrng[1])
-	  {
-	    /* If the offset is either indeterminate or in some range,
-	       try to constrain its upper bound to at most the size
-	       of the source object.  */
-	    access_ref aref;
-	    tree src = gimple_call_arg (stmt, 1);
-	    if (compute_objsize_r (src, stmt, false, 1, &aref, snlim, qry)
-		&& aref.sizrng[1] < offrng[1])
-	      offrng[1] = aref.sizrng[1];
-	  }
-
-	/* When the source is the empty string the returned pointer is
-	   a copy of the argument.  Otherwise stpcpy can also return
-	   a past-the-end pointer.  */
-	offrng[0] = 0;
-	*past_end = true;
-	return gimple_call_arg (stmt, 0);
-      }
-
-    default:
-      break;
+      return gimple_call_arg (call, 1);
     }
 
   return NULL_TREE;
@@ -759,9 +798,9 @@ access_ref::get_ref (vec<access_ref> *all_refs,
   if (!qry)
     qry = &empty_qry;
 
-  if (gimple *def_stmt = SSA_NAME_DEF_STMT (ref))
+  if (gimple *def_gs = SSA_NAME_DEF_STMT (ref))
     {
-      if (is_gimple_assign (def_stmt))
+      if (gassign *def_stmt = dyn_cast<gassign *> (def_gs))
 	{
 	  tree_code code = gimple_assign_rhs_code (def_stmt);
 	  if (code != MIN_EXPR && code != MAX_EXPR)
@@ -2133,7 +2172,8 @@ handle_ssa_name (tree ptr, bool addr, int ostype,
       return true;
     }
 
-  if (!is_gimple_assign (stmt))
+  gassign *assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     {
       /* Clear BASE0 since the assigned pointer might point into
 	 the middle of the object, set the maximum size range and,
@@ -2145,7 +2185,7 @@ handle_ssa_name (tree ptr, bool addr, int ostype,
       return true;
     }
 
-  tree_code code = gimple_assign_rhs_code (stmt);
+  tree_code code = gimple_assign_rhs_code (assign);
 
   if (code == MAX_EXPR || code == MIN_EXPR)
     {
@@ -2156,19 +2196,19 @@ handle_ssa_name (tree ptr, bool addr, int ostype,
       return true;
     }
 
-  tree rhs = gimple_assign_rhs1 (stmt);
+  tree rhs = gimple_assign_rhs1 (assign);
 
   if (code == POINTER_PLUS_EXPR
       && TREE_CODE (TREE_TYPE (rhs)) == POINTER_TYPE)
     {
       /* Compute the size of the object first. */
-      if (!compute_objsize_r (rhs, stmt, addr, ostype, pref, snlim, qry))
+      if (!compute_objsize_r (rhs, assign, addr, ostype, pref, snlim, qry))
 	return false;
 
       offset_int orng[2];
-      tree off = gimple_assign_rhs2 (stmt);
+      tree off = gimple_assign_rhs2 (assign);
       range_query *const rvals = qry ? qry->rvals : NULL;
-      if (get_offset_range (off, stmt, orng, rvals))
+      if (get_offset_range (off, assign, orng, rvals))
 	pref->add_offset (orng[0], orng[1]);
       else
 	pref->add_max_offset ();
@@ -2179,7 +2219,7 @@ handle_ssa_name (tree ptr, bool addr, int ostype,
 
   if (code == ADDR_EXPR || code == SSA_NAME)
     {
-      if (!compute_objsize_r (rhs, stmt, addr, ostype, pref, snlim, qry))
+      if (!compute_objsize_r (rhs, assign, addr, ostype, pref, snlim, qry))
 	return false;
       qry->put_ref (ptr, *pref, ostype);
       return true;
@@ -2192,7 +2232,7 @@ handle_ssa_name (tree ptr, bool addr, int ostype,
 	 and/or dereferenced the computed size and offset need
 	 not be meaningful for other queries involving the same
 	 pointer.  */
-      if (!compute_objsize_r (rhs, stmt, addr, ostype, pref, snlim, qry))
+      if (!compute_objsize_r (rhs, assign, addr, ostype, pref, snlim, qry))
 	return false;
 
       rhs = pref->ref;

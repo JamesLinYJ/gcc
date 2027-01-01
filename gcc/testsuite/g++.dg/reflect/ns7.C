@@ -1,6 +1,5 @@
 // PR c++/127349
 // { dg-do compile { target c++26 } }
-// { dg-additional-options "-freflection" }
 
 template<class> struct Y {};
 namespace M { template<class> struct W {}; }
@@ -9,12 +8,9 @@ namespace N {
   template<class T> using A = X<T>;
   inline namespace I { template<class> struct V {}; }
   using namespace M;
-  template<class, class> struct Z {};
   int v;
   template<class T> void fn ();
 }
-
-template<template<class> class> struct S {};
 
 template<auto ns>
 void

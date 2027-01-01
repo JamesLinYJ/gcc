@@ -55,7 +55,19 @@ update_location_discriminator (location_t loc,
 	? multiplicity_factor
 	: comp.multiplicity * multiplicity_factor;
       if (new_mult > DISCR_MULTIPLICITY_MAX)
-	new_mult = DISCR_MULTIPLICITY_MAX;
+	{
+	  static int warned_uid = -1;
+	  if (current_function_decl
+	      && warned_uid != (int) DECL_UID (current_function_decl))
+	    {
+	      warned_uid = DECL_UID (current_function_decl);
+	      warning_at (loc, OPT_Wauto_profile,
+			  "discriminator multiplicity %u exceeds "
+			  "the maximum %u",
+			  new_mult, DISCR_MULTIPLICITY_MAX);
+	    }
+	  new_mult = DISCR_MULTIPLICITY_MAX;
+	}
       comp.multiplicity = new_mult;
     }
 
@@ -105,6 +117,21 @@ assign_discriminators_to_bb (basic_block bb,
 			     unsigned int multiplicity_factor,
 			     unsigned int copyid)
 {
+  if (current_ir_type () != IR_GIMPLE)
+    {
+      rtx_insn *insn;
+      FOR_BB_INSNS (bb, insn)
+	{
+	  if (!INSN_P (insn) || !insn->has_location ())
+	    continue;
+	  location_t loc = insn->location ();
+	  insn->set_location
+	    (update_location_discriminator (loc, multiplicity_factor,
+						     copyid));
+	}
+      return;
+    }
+
   gimple_stmt_iterator gsi;
   gphi_iterator phi_gsi;
   edge e;
@@ -271,7 +298,7 @@ init_copyid_allocator (struct function *fn)
 	  FOR_BB_INSNS (bb, insn)
 	    {
 	      if (INSN_P (insn))
-		record_existing_copyid (INSN_LOCATION (insn), fn);
+		record_existing_copyid (insn->location (), fn);
 	    }
 	}
     }
@@ -298,6 +325,12 @@ allocate_copyid_base (location_t loc, unsigned int stride)
   if (loc == UNKNOWN_LOCATION)
     return 1;  /* Return default base copyid.  */
 
+  /* libdw rejects a compilation unit's line table if a discriminator needs
+     more than 24 bits.  This is a temporary workaround which does not change
+     the discriminator field widths.  */
+  const unsigned int max_copyid = (1U << (24 - DISCR_COPYID_SHIFT)) - 1;
+  static int warned_uid = -1;
+
   /* Check if this location has been seen before.  */
   unsigned int *existing = cfun->copyid_alloc->location_map->get (loc);
   if (existing)
@@ -306,9 +339,21 @@ allocate_copyid_base (location_t loc, unsigned int stride)
       unsigned int base = *existing;
       *existing += stride;  /* Update for next duplication.  */
 
-      /* Clamp to maximum.  */
-      if (*existing > DISCR_COPYID_MAX)
-	*existing = DISCR_COPYID_MAX;
+      if (*existing > max_copyid)
+	{
+	  if (current_function_decl
+	      && warned_uid != (int) DECL_UID (current_function_decl))
+	    {
+	      warned_uid = DECL_UID (current_function_decl);
+	      warning_at (loc, OPT_Wauto_profile,
+			  "too many copies for distinct discriminator "
+			  "copy ids, "
+			  "reusing copy id %u", max_copyid);
+	    }
+	  *existing = max_copyid;
+	  if (base > max_copyid)
+	    base = max_copyid;
+	}
       return base;
     }
   else
@@ -317,8 +362,19 @@ allocate_copyid_base (location_t loc, unsigned int stride)
 	 Start at 1 (not 0, which means "no copyid").  */
       unsigned int base = 1;
       unsigned int next = base + stride;
-      if (next > DISCR_COPYID_MAX)
-	next = DISCR_COPYID_MAX;
+      if (next > max_copyid)
+	{
+	  if (current_function_decl
+	      && warned_uid != (int) DECL_UID (current_function_decl))
+	    {
+	      warned_uid = DECL_UID (current_function_decl);
+	      warning_at (loc, OPT_Wauto_profile,
+			  "too many copies for distinct discriminator "
+			  "copy ids, "
+			  "reusing copy id %u", max_copyid);
+	    }
+	  next = max_copyid;
+	}
       /* Record this location for future duplications.  */
       cfun->copyid_alloc->location_map->put (loc, next);
 

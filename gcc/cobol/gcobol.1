@@ -1,3 +1,4 @@
+'\" t
 .ds lang COBOL
 .ds gcobol GCC\ \*[lang]\ Front-end
 .ds isostd ISO/IEC 1989:2023
@@ -83,6 +84,7 @@
 .Op Fl Wno-preprocessor-error
 .Op Fl Wno-procedure-not-found
 .Op Fl Wno-procedure-pointer
+.Op Fl Wno-refmod
 .Op Fl Wno-replace-error
 .Op Fl Wno-redefines-first
 .Op Fl Wno-redefines-table
@@ -97,6 +99,7 @@
 .Op Fl Wno-redefines-grow
 .Op Fl Wno-set-locale-to
 .Op Fl Wno-set-to-locale
+.Op Fl Wno-value-clause
 .Ar filename Op ...
 .
 .Sh DESCRIPTION
@@ -719,6 +722,8 @@ Warn if SECTION segments are used.
 Warn if SET LOCALE ... TO is used.
 .It Fl Wno-set-to-locale
 Warn if SET ... TO LOCALE is used.
+.It Fl Wno-value-clause
+Warn if VALUE has too many trailing blanks.
 .
 `.\" convert errors to warnings
 Warn if a line directive is malformed (instead of error).
@@ -744,6 +749,8 @@ Warn if PROCEDURE POINTER is used.
 Warn if a referenced procedure is not found (instead of error).
 .It Fl Wno-redefines-grow
 Warn if REDEFINES data item is larger.
+.It Fl Wno-refmod
+Allow a reference-modified STRING target without selecting the IBM, MF, or GNU dialect.
 .It Fl Wno-replace-error
 Warn if REPLACE cannot be processed (instead of error).
 .It Fl Wno-segment-error
@@ -1006,6 +1013,7 @@ variable with the same name.
 .It
 C can define a global nonstatic variable (with or without an initializer) at file scope and the COBOL variables
 will refer to it.
+.El
 .
 .Ss Implemented Exception Conditions
 By default, per ISO, no EC is enabled.  Implemented ECs may be enabled
@@ -1311,7 +1319,12 @@ hardware.
 IEEE 754 double-precision (8-byte) floating point, as provided by the
 hardware.
 .It Sy COMP-3 , Sy COMPUTATIONAL-3, Sy PACKED-DECIMAL
-currently unimplemented.
+packed decimal, two digits per byte, per
+.Sy PICTURE .
+The final half-byte holds the sign: 0xC for non-negative and 0xD for
+negative values, or 0xF if the
+.Sy PICTURE
+is unsigned.
 .It Sy COMP-5 , Sy COMPUTATIONAL-5
 little-endian integer, 1 to 16 bytes, per
 .Sy PICTURE.
@@ -1954,8 +1967,8 @@ precisely match the behavior of other \*[lang] compilers.
 You have been warned.
 .
 .Sh ENVIRONMENT
-.Bl -tag -width GCOBOL_LIBRARY_PATH
-.It Ev GCOBOL_LIBRARY_PATH
+.Bl -tag -width COBPATH
+.It Ev COBPATH
 If defined, specifies the directory paths to be used by the
 .Nm
 runtime library,
@@ -1965,11 +1978,11 @@ Like
 .Ev LD_LIBRARY_PATH ,
 it may contain several directory names separated by a colon
 .Pq Ql \&: .
-.Ev GCOBOL_LIBRARY_PATH
+.Ev COBPATH
 is searched first, followed by
 .Ev LD_LIBRARY_PATH .
 Note that
-.Ev GCOBOL_LIBRARY_PATH does not change where the runtime linker looks for
+.Ev COBPATH does not change where the runtime linker looks for
 .Pa libgcobol.so
 itself.
 How the runtime linker searches for
@@ -1978,18 +1991,21 @@ when the executable loads is controlled by
 .Xr ld.so 8 ,
 not libgcobol.
 .Pp
-Each directory is searched for a file whose name is based on the desired
-symbol.  The literal name, with
-.Ql ".so"
-appended, is tried first.  For each such file,
+Each directory is searched for files whose names are based on the desired
+symbol.  As an example, consider a CALL to the program-id "FooBar". When the
+.Sy CALL-CONVENTION COBOL
+is operative, the symbol is forced to lowercase and an attempt is made to find
+"FOOBAR.so", followed by an attempt to find "foobar.so".  When
+.Sy CALL-CONVENTION VERBATIM
+is operative, attempts are made to find "FOOBAR.so", then "FooBar.so, and finally
+"foobar.so".  For each such file,
 .Xr dlopen 3
 is attempted, and if successful,
 .Xr dlsym 3 is used to search for the 
-symbol.  If either fails, a second attempt is made after converting
-the desired symbol to lowercase.
+symbol.
 .Pp
 When 
-.Ev GCOBOL_LIBRARY_PATH and 
+.Ev COBPATH and 
 .Ev LD_LIBRARY_PATH are not explicitly used, 
 binaries produced by
 .Nm
@@ -2319,8 +2335,9 @@ which is input to the GCC back-end.
 .Bl -bullet -compact
 .It
 .Nm
-has been tested only on x64 and Apple M1 processors running Linux in
-64-bit mode.
+requires a 64-bit target.  The runtime library is built for
+x86_64, aarch64, powerpc64le, and riscv64 Linux, x86_64 FreeBSD, and
+x86_64 Darwin (macOS).
 .It
 The I/O support has not been extensively tested, and does not
 implement or emulate many features related to VSAM and other mainframe

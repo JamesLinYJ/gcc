@@ -1,7 +1,8 @@
 /* { dg-do compile } */
 /* { dg-options "-O2 -fomit-frame-pointer" } */
+/* { dg-additional-options "-fno-pie" { target ia32 } } */
 /* { dg-final { check-function-bodies "**" "*#" "" { target { ! *-*-darwin* } } {^\t?\.} } } */
-/* { dg-final { check-function-bodies "*D" "*E" "" { target { *-*-darwin* && lp64 } } {^\t?\.} } } */
+/* { dg-final { check-function-bodies "*M" "" "" { target { *-*-darwin* && lp64 } } {^\t?\.} } } */
 
 /*
 **foo:
@@ -14,12 +15,11 @@
 *#
 
 * Darwin indirects the extern.
-*Dfoo:
-*D	movq	_bar@GOTPCREL\(%rip\), %rax
-*D	addl	\$123, \(%rax\)
-*D	ret
-*D...
-*E
+*Mfoo:
+*M	movq	_bar@GOTPCREL\(%rip\), %rax
+*M	addl	\$123, \(%rax\)
+*M	ret
+*M...
 */
 
 extern volatile int bar;

@@ -1582,11 +1582,11 @@ archs4x, archs4xd"
   ")
 
 (define_insn "*movsicc_insn"
-  [(set (match_operand:SI 0 "dest_reg_operand" "=w,w")
+  [(set (match_operand:SI 0 "dest_reg_operand" "=w,w,w")
   	(if_then_else:SI (match_operator 3 "proper_comparison_operator"
   		       [(match_operand 4 "cc_register" "") (const_int 0)])
-  		      (match_operand:SI 1 "nonmemory_operand" "cL,Cal")
-  		      (match_operand:SI 2 "register_operand" "0,0")))]
+			(match_operand:SI 1 "nonmemory_operand" "cL,Cal,0")
+			(match_operand:SI 2 "register_operand" "0,0,c")))]
   ""
 {
   if (rtx_equal_p (operands[1], const0_rtx) && GET_CODE (operands[3]) == NE
@@ -1597,10 +1597,10 @@ archs4x, archs4xd"
       && rtx_equal_p (operands[1], constm1_rtx)
       && GET_CODE (operands[3]) == LTU)
     return "sbc.cs\\t%0,%0,%0";
-  return "mov.%d3\\t%0,%1";
+  return which_alternative == 2 ? "mov.%D3\\t%0,%2" : "mov.%d3\\t%0,%1";
 }
-  [(set_attr "type" "cmove,cmove")
-   (set_attr "length" "4,8")])
+  [(set_attr "type" "cmove,cmove,cmove")
+   (set_attr "length" "4,8,4")])
 
 ;; When there's a mask of a single bit, and then a compare to 0 or 1,
 ;; if the single bit is the sign bit, then GCC likes to convert this
@@ -4600,7 +4600,7 @@ archs4x, archs4xd"
   emit_insn
     (gen_rtx_COND_EXEC
       (VOIDmode,
-       gen_rtx_GE (VOIDmode, gen_rtx_REG (CC_ZNmode, CC_REG), const0_rtx),
+       gen_rtx_GT (VOIDmode, gen_rtx_REG (CC_ZNmode, CC_REG), const0_rtx),
        gen_rtx_SET (operands[0], plus_constant (SImode, operands[0], 1))));
   DONE;
 }
@@ -4645,7 +4645,7 @@ archs4x, archs4xd"
     (gen_rtx_COND_EXEC
       (VOIDmode,
        gen_rtx_LT (VOIDmode, gen_rtx_REG (CC_ZNmode, CC_REG), const0_rtx),
-       gen_rtx_SET (operands[0], GEN_INT (32))));
+       gen_rtx_SET (operands[0], GEN_INT (31))));
   emit_insn
     (gen_rtx_COND_EXEC
       (VOIDmode,
@@ -4786,7 +4786,7 @@ archs4x, archs4xd"
   [(set_attr "type" "load")])
 
 (define_insn "stdi<mode>"
-  [(unspec_volatile [(match_operand:ALLI 0 "memory_operand"    "m,m,Usc")
+  [(unspec_volatile [(match_operand:ALLI 0 "move_dest_operand" "m,m,Usc")
 		     (match_operand:ALLI 1 "nonmemory_operand" "r,Cm3,i")]
 		    VUNSPEC_ARC_STDI)]
   ""
@@ -4795,7 +4795,7 @@ archs4x, archs4xd"
    (set_attr "type" "store")])
 
 (define_insn_and_split "*stdidi_split"
-  [(unspec_volatile [(match_operand:DI 0 "memory_operand"   "m")
+  [(unspec_volatile [(match_operand:DI 0 "non_mod_move_dest_operand" "m")
 		     (match_operand:DI 1 "register_operand" "r")]
 		    VUNSPEC_ARC_STDI)]
   "!TARGET_LL64"

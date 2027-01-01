@@ -638,33 +638,54 @@ struct arith_t {
     return "???";
   }
 
-  void numeric_ok() {
-    are_numeric(locs.A, A);
-    are_numeric(locs.B, B);
-    are_numeric(locs.tgts, tgts);
-    is_numeric(locs.remainder, cbl_num_result_t{prohibited_e,remainder});
+  bool numeric_ok( bool index_acceptable = false ) {
+    bool ok = are_numeric(locs.A, A, false);
+    ok = are_numeric(locs.B, B, index_acceptable) && ok;
+    for( const auto& tgt : tgts ) {
+      // Without GIVING, a receiving field also supplies an input value.
+      if( format != giving_e && tgt.refer.field
+          && !::is_numeric(tgt.refer.field) ) {
+        ok = is_numeric(tgt.refer.loc, tgt.refer, index_acceptable) && ok;
+      } else {
+        ok = is_numeric(tgt.refer.loc, tgt, index_acceptable) && ok;
+      }
+    }
+    return is_numeric(locs.remainder,
+                      cbl_num_result_t{prohibited_e,remainder}, false) && ok;
   }
 
  protected:
-  static bool is_numeric( const cbl_loc_t& loc, const cbl_refer_t& r ) {
-    if( r.field && ! ::is_numeric(r.field) ) {
-      error_msg(loc, "%qs (%s) is not numeric",
-                nice_name_of(r.field),
-                cbl_field_type_name(r.field->type));
-      return false;
+  static bool is_numeric( const cbl_loc_t& loc,
+                          const cbl_refer_t& r, bool index_acceptable ) {
+    if( r.field ) {
+      bool operand_ok = ::is_numeric(r.field);
+
+      if( operand_ok && r.field->type == FldIndex  ) {
+        operand_ok = index_acceptable;
+      }
+
+      if( ! operand_ok ) {
+        if( r.field->type != FldInvalid ) {
+          error_msg(loc, "%qs (%s) is not numeric",
+                    nice_name_of(r.field),
+                    cbl_field_type_name(r.field->type));
+        }
+        return false;
+      }
     }
     return true;
   }
-  static bool is_numeric( const cbl_loc_t& loc, const cbl_num_result_t& res ) {
+  static bool is_numeric( const cbl_loc_t& loc,
+                          const cbl_num_result_t& res, bool index_acceptable ) {
     // only targets have rounding, and may be numeric-edited
     bool edited = res.refer.field && res.refer.field->type == FldNumericEdited;
-    return edited || is_numeric( loc, res.refer );
+    return edited || is_numeric( loc, res.refer, index_acceptable );
   }
   template <typename T>
-  static bool are_numeric( const cbl_loc_t& loc, const T& args ) {
+  static bool are_numeric( const cbl_loc_t& loc, const T& args, bool index_acceptable ) {
     bool ok = true;
     for (const auto& elem : args) {
-      ok = ok && is_numeric(loc, elem);
+      ok = is_numeric(loc, elem, index_acceptable) && ok;
     }
     return ok;
   }
@@ -692,6 +713,10 @@ struct ast_op_t : private std::stack<rpn_t>{
 
   static bool op_ok( const cbl_loc_t& loc, char op, const ast_op_t *rhs );
 
+  void mark_arithmetic_expression() {
+    if( c.size() == 1 ) top().term.arithmetic_expression = true;
+  }
+
   cbl_refer_t * expr( cbl_refer_t * term ) {
     dbgmsg("ast_op_t::%s:%d: %s", __func__, __LINE__, field_str(term->field));
     push( rpn_t(*term) );
@@ -714,7 +739,9 @@ struct ast_op_t : private std::stack<rpn_t>{
   }
 
   cbl_refer_t * compute( ast_op_t *operand ) {
-    return c.size() == 1 ? &operand->top().term : compute();
+    auto result = c.size() == 1 ? &operand->top().term : compute();
+    result->arithmetic_expression |= c.size() != 1;
+    return result;
   }
 
   /*
@@ -878,6 +905,9 @@ class eval_subject_t {
   cbl_field_t *subject() const {
     if( pcol == columns.end() ) return nullptr;
     return pcol->field;
+  }
+  const cbl_refer_t *subject_reference() const {
+    return pcol == columns.end() ? nullptr : &*pcol;
   }
   size_t subject_count() const { return columns.size(); }
   size_t  object_count() { return  std::distance(columns.begin(), pcol); }
@@ -1075,9 +1105,18 @@ perform_current(void) {
 
 static inline perform_t *
 perform_tgt_set( cbl_label_t *from, cbl_label_t *to = NULL ) {
+  cbl_label_t * current_section();
   struct perform_t *perf = perform_current();
   perf->tgt = cbl_perform_tgt_t(from, to);
-  match_proc::statement_add();
+  size_t isection = symbol_index(symbol_elem_of(current_section()));
+  for(  auto label : {from, to} ) {
+    if( label ) {
+      const char *qual = label->parent?
+        cbl_label_of(symbol_at(label->parent))->name : nullptr;
+      match_proc::statement_compose( label->line, isection, label->name, qual );
+      match_proc::statement_add();
+    }
+  }
   return perf;
 }
 
@@ -1309,7 +1348,7 @@ struct refer_list_t {
   }
   // the source is not always to be deleted
   explicit refer_list_t( const cbl_refer_t& refer ) : refers(1, refer) {}
-  
+
   refer_list_t * push_back( cbl_refer_t *refer ) {
     refers.push_back(*refer);
     delete refer;
@@ -1385,6 +1424,30 @@ struct refer_collection_t {
       n += p->refers.size();
     }
     return n;
+  }
+
+  bool dump() const {
+    int nerr = 0;
+    fprintf(stderr, "%lu lists, ", (unsigned long)lists.size());
+    for( const auto& marked : lists ) {
+      const char *sep = "";
+      if( marked.marker ) {
+        fprintf( stderr, "marked: %s, ", marked.marker->name() );
+        sep = "\t";
+      }
+      fprintf(stderr, "%lu refers, ", (unsigned long)marked.refers.size());
+      int i=0;
+      for( const cbl_refer_t& refer : marked.refers ) {
+        if( refer.field ) {
+          fprintf( stderr, "%s[%d] %s\n", sep, i, refer.name() );
+        } else {
+          fprintf( stderr, "%s[%d] field is NULL\n", sep, i );
+          nerr++;
+        }
+        ++i;
+      }
+    }
+    return 0 == nerr;
   }
 };
 
@@ -2399,6 +2462,7 @@ static class current_t {
     if( enabled_exceptions.size() ) {
       declaratives_evaluate();
     }
+    parser_check_fatal_exception();
 
     assert(!programs.empty());
 
@@ -2837,6 +2901,70 @@ static relop_t relop_of(int);
 static relop_t relop_invert(relop_t op);
 
 static enum classify_t classify_of( int token );
+
+static bool
+valid_sign_condition( const cbl_loc_t& loc, const cbl_refer_t& operand ) {
+  const auto field = operand.field;
+  // The field overload of is_numeric also recognizes figurative ZERO.
+  // INDEX is computable, but is not a numeric sign-condition operand.
+  if( !operand.is_pointer() && !operand.is_refmod_reference()
+      && field->level != 88 && field->type != FldIndex
+      && is_numeric(field) ) {
+    return true;
+  }
+  error_msg(loc, "%qs (%s) is not a valid operand for a sign condition; "
+            "a numeric operand is required",
+            nice_name_of(field), cbl_field_type_name(field->type));
+  return false;
+}
+
+static bool
+valid_class_condition( const cbl_loc_t& loc, const cbl_refer_t& operand,
+                       classify_t type ) {
+  const char *name;
+  switch( type ) {
+  case ClassNumericType:    name = "NUMERIC"; break;
+  case ClassAlphabeticType: name = "ALPHABETIC"; break;
+  case ClassLowerType:      name = "ALPHABETIC-LOWER"; break;
+  case ClassUpperType:      name = "ALPHABETIC-UPPER"; break;
+  default: return true; // Preserve DBCS and KANJI handling.
+  }
+
+  auto field = operand.field;
+  if( operand.arithmetic_expression ) {
+    error_msg(loc, "arithmetic expression is not a valid operand for IS %s",
+              name);
+    return false;
+  }
+  bool invalid = is_literal(field)
+    || operand.is_pointer() || field->type == FldIndex;
+  if( operand.is_refmod_reference() ) {
+    // Only character representations can supply a character reference.
+    switch( field->type ) {
+    case FldGroup:
+    case FldAlphanumeric:
+    case FldAlphaEdited:
+    case FldNumericDisplay:
+    case FldNumericEdited:
+      break;
+    default:
+      invalid = true;
+      break;
+    }
+  }
+  if( type != ClassNumericType ) {
+    // Reference modification supplies character data, including when the
+    // underlying item is numeric-edited.  is_numeric handles numeric DISPLAY
+    // reference modification as well.
+    invalid |= !operand.is_refmod_reference()
+      && (is_numeric(operand) || field->type == FldNumericEdited);
+  }
+  if( invalid ) {
+    error_msg(loc, "%qs (%s) is not a valid operand for IS %s",
+              field->name, cbl_field_type_str(field->type) + 3, name);
+  }
+  return !invalid;
+}
 
 static void subscript_dimension_error( cbl_loc_t loc, size_t, const cbl_refer_t *name );
 
@@ -3316,32 +3444,13 @@ group_attr( const cbl_field_t * field ) {
   return p->attr;
 }
 
-/*       
+/*
  * 13.16.3 Syntax rules
  * a) if the literal is alphanumeric, 'PICTURE X(length)'
  * b) if the literal is boolean, 'PICTURE 1(length)'
  * c) if the literal is national, 'PICTURE N(length)'
  * (We don't support boolean yet.)
  */
-static void
-update_prior_invalid_field( const cbl_field_t *field = nullptr) {
-  symbol_elem_t *e = field? symbol_at(field->our_index) :  symbols_end();
-  e--;
-  if( e->type == SymDataSection ) e--;
-  if( (e)->type == SymField ) {
-    auto f = cbl_field_of(e);
-    if( ! field ) field = f; // fake it
-    if( field->level <= f->level ) {
-      if( f->type == FldInvalid && f->data.has_initial_value() ) {
-        if( f->has_attr(quoted_e) ) {
-          f->type = FldAlphanumeric;
-          assert(0 < f->char_capacity());
-        }
-      }
-    }
-  }
-}
-
 static struct cbl_field_t *
 field_add( const cbl_loc_t& loc, cbl_field_t *field ) {
   switch(current_data_section) {
@@ -3376,9 +3485,10 @@ field_add( const cbl_loc_t& loc, cbl_field_t *field ) {
       return NULL;
       break;
     }
-  } else {
-    update_prior_invalid_field(field);
   }
+
+  update_prior_invalid_field(field);
+
   return field;
 }
 
@@ -3707,7 +3817,8 @@ parser_move_carefully( const char */*F*/, int /*L*/,
       return false;
     }
 
-    if( is_index ) {
+    // Neither operand is FldInvalid.
+    if( is_index ) { // index move
       if( tgt.field->type != FldIndex && src.field->type != FldIndex) {
         auto msg = xasprintf("invalid SET %s (%s) TO %s (%s): not a field index",
                              name_of(tgt.field), cbl_field_type_name(tgt.field->type),
@@ -3721,25 +3832,39 @@ parser_move_carefully( const char */*F*/, int /*L*/,
             tgt.field->type == FldPointer ) {
           dialect_ok(src.loc, MfMovePointer, "MOVE POINTER");
         } else {
+          // other invalid move
+          const char * src_type = src.field->type == FldInvalid?
+            "undefined" : cbl_field_type_name(src.field->type);
+          const char * tgt_type = tgt.field->type == FldInvalid?
+            "undefined" : cbl_field_type_name(tgt.field->type);
+
+          if( 0 < src.field->data.rdigits ) src_type = "non-integer";
+          if( 0 < src.field->has_attr(all_alpha_e) ) src_type = "ALPHABETIC";
+
           error_msg(src.loc, "cannot MOVE %qs (%s) TO %qs (%s)",
-                    nice_name_of(src.field), cbl_field_type_name(src.field->type),
-                    nice_name_of(tgt.field), cbl_field_type_name(tgt.field->type));
+                    nice_name_of(src.field), src_type,
+                    nice_name_of(tgt.field), tgt_type);
         }
       }
     }
-  }
+  } // end target list
+
   size_t ntgt = tgt_list->targets.size();
   std::vector <cbl_refer_t>  tgts(ntgt);
   std::transform( tgt_list->targets.begin(), tgt_list->targets.end(), tgts.begin(),
                   []( const cbl_num_result_t& res ) { return res.refer; } );
-  parser_move(ntgt, tgts.data(), src);
+  if( is_index ) {
+    parser_set_indices(ntgt, tgts.data(), src);
+  } else {
+    parser_move(ntgt, tgts.data(), src);
+  }
   delete tgt_list;
   return true;
 }
-#define parser_move2(P, S) \
-        parser_move_carefully(__func__, __LINE__, (P), (S), false)
-#define parser_index(P, S) \
-        parser_move_carefully(__func__, __LINE__, (P), (S), true)
+#define parser_move2(P, S)                                      \
+  parser_move_carefully(__func__, __LINE__, (P), (S), false)
+#define parser_index(P, S)                                      \
+  parser_move_carefully(__func__, __LINE__, (P), (S), true)
 
 static void
 ast_set_pointers( const list<cbl_num_result_t>& tgts, cbl_refer_t src ) {
@@ -3762,13 +3887,12 @@ ast_save_locale( cbl_refer_t refer, int /* token */ ) {
   cbl_unimplemented("SET identifier-11 TO LOCALE");
 }
 
-void
-stringify( refer_collection_t *inputs,
-           const cbl_refer_t& into, const cbl_refer_t& pointer,
-           cbl_label_t  *on_error = NULL,
-           cbl_label_t *not_error = NULL);
+bool stringify( refer_collection_t *inputs,
+                const cbl_refer_t& into, const cbl_refer_t& pointer,
+                cbl_label_t  *on_error = NULL,
+                cbl_label_t *not_error = NULL);
 
-void unstringify( const cbl_refer_t& src, refer_list_t *delimited,
+bool unstringify( const cbl_refer_t& src, refer_list_t *delimited,
                   unstring_into_t * into,
                   cbl_label_t  *on_error = NULL,
                   cbl_label_t *not_error = NULL );

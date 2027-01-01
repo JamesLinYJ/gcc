@@ -2535,7 +2535,7 @@ add_functions (void)
 
   add_sym_1 ("leadz", GFC_ISYM_LEADZ, CLASS_ELEMENTAL, ACTUAL_NO,
 	     BT_INTEGER, di, GFC_STD_F2008,
-	     gfc_check_i, gfc_simplify_leadz, NULL,
+	     gfc_check_iu, gfc_simplify_leadz, NULL,
 	     i, BT_INTEGER, di, REQUIRED);
 
   make_generic ("leadz", GFC_ISYM_LEADZ, GFC_STD_F2008);
@@ -3427,7 +3427,7 @@ add_functions (void)
 
   add_sym_1 ("trailz", GFC_ISYM_TRAILZ, CLASS_ELEMENTAL, ACTUAL_NO,
 	     BT_INTEGER, di, GFC_STD_F2008,
-	     gfc_check_i, gfc_simplify_trailz, NULL,
+	     gfc_check_iu, gfc_simplify_trailz, NULL,
 	     i, BT_INTEGER, di, REQUIRED);
 
   make_generic ("trailz", GFC_ISYM_TRAILZ, GFC_STD_F2008);
@@ -5652,6 +5652,20 @@ gfc_convert_type_warn (gfc_expr *expr, gfc_typespec *ts, int eflag, int wflag,
   if (array && from_ts.type == BT_CHARACTER
       && (gfc_numeric_ts (ts) || ts->type == BT_LOGICAL))
     goto bad;
+
+  if (from_ts.type == BT_BOZ
+      && (ts->type == BT_INTEGER || ts->type == BT_REAL))
+    {
+      if (!gfc_notify_std (GFC_STD_F2023,
+			   "BOZ literal constant at %L", &expr->where))
+	return false;
+
+      if (ts->type == BT_INTEGER)
+	return gfc_boz2int (expr, ts->kind);
+
+      if (ts->type == BT_REAL)
+	return gfc_boz2real (expr, ts->kind);
+    }
 
   sym = find_conv (&expr->ts, ts);
   if (sym == NULL)

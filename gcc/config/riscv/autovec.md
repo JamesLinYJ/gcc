@@ -452,6 +452,27 @@
   }
 )
 
+;; -------------------------------------------------------------------------
+;; ---- [INT,FP] Initialize from two half-width vectors
+;; -------------------------------------------------------------------------
+
+(define_expand "vec_init<mode><v_half>"
+  [(match_operand:V_HAS_HALF 0 "register_operand")
+   (match_operand 1 "")]
+  "TARGET_VECTOR
+   && known_le (GET_MODE_SIZE (<MODE>mode),
+		riscv_regmode_natural_size (<MODE>mode))"
+{
+  gcc_assert (GET_CODE (operands[1]) == PARALLEL);
+  gcc_assert (XVECLEN (operands[1], 0) == 2);
+
+  rtx low = force_reg (<V_HALF>mode, XVECEXP (operands[1], 0, 0));
+  rtx high = force_reg (<V_HALF>mode, XVECEXP (operands[1], 0, 1));
+
+  emit_insn (gen_vec_concat (<MODE>mode, operands[0], low, high));
+  DONE;
+})
+
 ;; Slide an RVV vector left and insert a scalar into element 0.
 (define_expand "vec_shl_insert_<mode>"
   [(match_operand:V_VLSI 0 "register_operand")
@@ -913,7 +934,8 @@
   [(set (match_operand:<V_QUAD_TRUNC> 0 "register_operand")
     (float_truncate:<V_QUAD_TRUNC>
      (match_operand:VQEXTF 1 "register_operand")))]
-  "TARGET_VECTOR && (TARGET_ZVFHMIN || TARGET_ZVFH)"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR
+   && (TARGET_ZVFHMIN || TARGET_ZVFH)"
 {
   rtx half = gen_reg_rtx (<V_DOUBLE_TRUNC>mode);
   rtx opshalf[] = {half, operands[1]};
@@ -944,7 +966,7 @@
   [(set (match_operand:<VCONVERT> 0 "register_operand")
 	(any_fix:<VCONVERT>
 	  (match_operand:V_VLSF 1 "register_operand")))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
@@ -993,7 +1015,7 @@
   [(set (match_operand:VWCONVERTI 0 "register_operand")
 	(any_fix:VWCONVERTI
 	  (match_operand:<VNCONVERT> 1 "register_operand")))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
@@ -1037,7 +1059,7 @@
   [(set (match_operand:<VNCONVERT> 0 "register_operand")
 	(any_fix:<VNCONVERT>
 	  (match_operand:V_VLSF 1 "register_operand")))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
@@ -1114,9 +1136,9 @@
 }
 [(set_attr "type" "vialu")])
 
-;; -------------------------------------------------------------------------------
+;; ----------------------------------------------------------------------------
 ;; - [INT] ABS expansion
-;; -------------------------------------------------------------------------------
+;; ----------------------------------------------------------------------------
 
 (define_expand "abs<mode>2"
   [(set (match_operand:V_VLSI 0 "register_operand")
@@ -1131,6 +1153,15 @@
       DONE;
     }
 
+  if (TARGET_XXTVCODER)
+    {
+      rtx ops[] = {operands[0], operands[1],
+		   gen_const_vec_duplicate (<MODE>mode, const0_rtx)};
+      riscv_vector::emit_vlmax_insn (CODE_FOR_xt_pred_vcoder_vabd<mode>,
+				     riscv_vector::BINARY_OP, ops);
+      DONE;
+    }
+
   rtx neg = gen_reg_rtx (<MODE>mode);
   rtx ops1[] = {neg, operands[1]};
   riscv_vector::emit_vlmax_insn (CODE_FOR_pred_neg<mode>,
@@ -1139,6 +1170,89 @@
   rtx ops2[] = {operands[0], operands[1], neg};
   riscv_vector::emit_vlmax_insn (CODE_FOR_pred_smax<mode>,
 				 riscv_vector::BINARY_OP, ops2);
+  DONE;
+})
+
+;; ----------------------------------------------------------------------------
+;; - [INT] Absolute differences
+;; ----------------------------------------------------------------------------
+(define_insn_and_split "<su>abd<mode>3"
+  [(set (match_operand:V_VLSI 0 "register_operand" "=vr")
+	(unspec:V_VLSI
+	 [(match_operand:V_VLSI 1 "register_operand" "vr")
+	  (match_operand:V_VLSI 2 "register_operand" "vr")]
+	 UNSPEC_VABD))]
+  "(TARGET_ZVABD || TARGET_XXTVCODER) && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+{
+  insn_code icode = TARGET_ZVABD ? CODE_FOR_pred_vabd<su><mode>
+				 : CODE_FOR_xt_pred_vcoder_vabd<u><mode>;
+  riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+  DONE;
+}
+[(set_attr "type" "vialu")])
+
+;; ----------------------------------------------------------------------------
+;; - [INT] Sum of absolute differences
+;; ----------------------------------------------------------------------------
+
+;; These are supported directly.
+(define_expand "<su>sad<mode><v_double_trunc>"
+  [(set (match_operand:VWEXTI_HS 0 "register_operand" "=vr")
+    (unspec:VWEXTI_HS
+	 [(match_operand:<V_DOUBLE_TRUNC> 1 "register_operand" "vr")
+	  (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")
+	  (match_operand:VWEXTI_HS 3 "nonmemory_operand")]
+	 UNSPEC_VABD))]
+  "TARGET_ZVABD || TARGET_XXTVCODER"
+{
+  if (TARGET_XXTVCODER && operands[3] == CONST0_RTX (<MODE>mode))
+    {
+      riscv_vector::emit_vlmax_insn (CODE_FOR_xt_pred_vcoder_vwabd<u><mode>,
+				     riscv_vector::BINARY_OP, operands);
+      DONE;
+    }
+
+  rtx acc = force_reg (<MODE>mode, operands[3]);
+  rtx ops[] = {operands[0], acc, operands[1], operands[2]};
+  insn_code icode = TARGET_ZVABD ? CODE_FOR_pred_widen_abd_plus<su><mode>
+				 : CODE_FOR_xt_pred_vcoder_vwaba<u><mode>;
+  riscv_vector::emit_vlmax_insn (icode, riscv_vector::WIDEN_TERNARY_OP, ops);
+  DONE;
+})
+
+;; These we can synthesize.
+(define_expand "<su>sad<mode><v_quad_trunc>"
+  [(set (match_operand:VWEXTI_S 0 "register_operand" "=vr")
+    (unspec:VWEXTI_S
+        [(match_operand:<V_QUAD_TRUNC> 1 "register_operand" "vr")
+         (match_operand:<V_QUAD_TRUNC> 2 "register_operand" "vr")
+         (match_operand:VWEXTI_S 3 "register_operand")]
+        UNSPEC_VABD))]
+  "TARGET_ZVABD || TARGET_XXTVCODER"
+{
+  rtx abd = gen_reg_rtx (<V_DOUBLE_TRUNC>mode);
+  if (TARGET_XXTVCODER)
+    {
+      rtx ops1[] = {abd, operands[1], operands[2]};
+      insn_code icode = CODE_FOR_xt_pred_vcoder_vwabd<u><v_double_trunc>;
+      riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, ops1);
+    }
+  else
+    {
+      emit_move_insn (abd, CONST0_RTX (<V_DOUBLE_TRUNC>mode));
+      rtx ops1[] = {abd, abd, operands[1], operands[2]};
+      insn_code icode = CODE_FOR_pred_widen_abd_plus<su><v_double_trunc>;
+      riscv_vector::emit_vlmax_insn (icode, riscv_vector::WIDEN_TERNARY_OP, ops1);
+    }
+
+  rtx ops2[] = {operands[0], operands[3], abd};
+  riscv_vector::emit_vlmax_insn (code_for_pred_single_widen_add (ZERO_EXTEND,
+								 <MODE>mode),
+				 riscv_vector::BINARY_OP, ops2);
+
   DONE;
 })
 
@@ -1513,69 +1627,6 @@
   "TARGET_VECTOR"
 {
   emit_insn (gen_vec_extract<mode>qi (operands[0], operands[1], operands[2]));
-  DONE;
-})
-
-;; -------------------------------------------------------------------------
-;; ---- [INT,FP] Extract a vector from a vector.
-;; -------------------------------------------------------------------------
-;; TODO: This can be extended to allow basically any extract mode.
-;; For now this helps optimize VLS subregs like (subreg:V2DI (reg:V4DI) 16)
-;; that would otherwise need to go via memory.
-
-(define_expand "vec_extract<mode><vls_half>"
-  [(set (match_operand:<VLS_HALF>	 0 "nonimmediate_operand")
-     (vec_select:<VLS_HALF>
-       (match_operand:VLS_HAS_HALF	 1 "register_operand")
-       (parallel
-	 [(match_operand		 2 "immediate_operand")])))]
-  "TARGET_VECTOR"
-{
-  int sz = GET_MODE_NUNITS (<VLS_HALF>mode).to_constant ();
-  int part = INTVAL (operands[2]);
-
-  rtx start = GEN_INT (part * sz);
-  rtx tmp = operands[1];
-
-  if (part != 0)
-    {
-      tmp = gen_reg_rtx (<MODE>mode);
-
-      rtx ops[] = {tmp, operands[1], start};
-      riscv_vector::emit_vlmax_insn
-	(code_for_pred_slide (UNSPEC_VSLIDEDOWN, <MODE>mode),
-	 riscv_vector::BINARY_OP, ops);
-    }
-
-  emit_move_insn (operands[0], gen_lowpart (<VLS_HALF>mode, tmp));
-  DONE;
-})
-
-(define_expand "vec_extract<mode><vls_quarter>"
-  [(set (match_operand:<VLS_QUARTER>	 0 "nonimmediate_operand")
-     (vec_select:<VLS_QUARTER>
-       (match_operand:VLS_HAS_QUARTER	 1 "register_operand")
-       (parallel
-	 [(match_operand		 2 "immediate_operand")])))]
-  "TARGET_VECTOR"
-{
-  int sz = GET_MODE_NUNITS (<VLS_QUARTER>mode).to_constant ();
-  int part = INTVAL (operands[2]);
-
-  rtx start = GEN_INT (part * sz);
-  rtx tmp = operands[1];
-
-  if (part != 0)
-    {
-      tmp = gen_reg_rtx (<MODE>mode);
-
-      rtx ops[] = {tmp, operands[1], start};
-      riscv_vector::emit_vlmax_insn
-	(code_for_pred_slide (UNSPEC_VSLIDEDOWN, <MODE>mode),
-	 riscv_vector::BINARY_OP, ops);
-    }
-
-  emit_move_insn (operands[0], gen_lowpart (<VLS_QUARTER>mode, tmp));
   DONE;
 })
 
@@ -2539,6 +2590,30 @@
     DONE;
   })
 
+(define_expand "cond_len_index_first_active_<mode>"
+  [(match_operand:DI 0 "register_operand")
+   (match_operand:VB_VLS 1 "vector_mask_operand")
+   (match_operand:VB_VLS 2 "register_operand")
+   (match_operand 3 "autovec_length_operand")
+   (match_operand 4 "const_0_operand")]
+  "TARGET_VECTOR"
+  {
+    riscv_vector::expand_cond_len_index_first_active (operands);
+    DONE;
+  })
+
+(define_expand "cond_len_any_active_<mode>"
+  [(match_operand:DI 0 "register_operand")
+   (match_operand:VB_VLS 1 "vector_mask_operand")
+   (match_operand:VB_VLS 2 "register_operand")
+   (match_operand 3 "autovec_length_operand")
+   (match_operand 4 "const_0_operand")]
+  "TARGET_VECTOR"
+  {
+    riscv_vector::expand_cond_len_any_active (operands);
+    DONE;
+  })
+
 ;; -------------------------------------------------------------------------
 ;; ---- [INT] Average.
 ;; -------------------------------------------------------------------------
@@ -2717,7 +2792,8 @@
 (define_expand "btrunc<mode>2"
   [(match_operand:V_VLSF 0 "register_operand")
    (match_operand:V_VLSF 1 "register_operand")]
-  "TARGET_VECTOR && !flag_trapping_math && !flag_rounding_math"
+  "TARGET_VECTOR && !TARGET_XTHEADVECTOR
+   && !flag_trapping_math && !flag_rounding_math"
   {
     riscv_vector::expand_vec_trunc (operands[0], operands[1], <MODE>mode,
 				    <VCONVERT>mode);
@@ -2964,67 +3040,6 @@
   }
 )
 
-;; =========================================================================
-;; == Early break auto-vectorization patterns
-;; =========================================================================
-
-;; vcond_mask_len (mask, 1s, 0s, len, bias)
-;; => mask[i] = mask[i] && i < len ? 1 : 0
-(define_insn_and_split "vcond_mask_len_<mode>"
-  [(set (match_operand:VB 0 "register_operand")
-    (unspec: VB [
-     (match_operand:VB 1 "register_operand")
-     (match_operand:VB 2 "const_1_operand")
-     (match_operand:VB 3 "const_0_operand")
-     (match_operand 4 "autovec_length_operand")
-     (match_operand 5 "const_0_operand")] UNSPEC_SELECT_MASK))]
-  "TARGET_VECTOR
-   && can_create_pseudo_p ()
-   && riscv_vector::get_vector_mode (Pmode, GET_MODE_NUNITS (<MODE>mode)).exists ()"
-  "#"
-  "&& 1"
-  [(const_int 0)]
-  {
-    machine_mode mode = riscv_vector::get_vector_mode (Pmode,
-			GET_MODE_NUNITS (<MODE>mode)).require ();
-    rtx reg = gen_reg_rtx (mode);
-    riscv_vector::expand_vec_series (reg, const0_rtx, const1_rtx);
-    rtx dup_rtx = gen_rtx_VEC_DUPLICATE (mode, operands[4]);
-    insn_code icode = code_for_pred_cmp_scalar (mode);
-    rtx cmp = gen_rtx_fmt_ee (LTU, <MODE>mode, reg, dup_rtx);
-    rtx ops[] = {operands[0], operands[1], operands[1], cmp, reg, operands[4]};
-    emit_vlmax_insn (icode, riscv_vector::COMPARE_OP_MU, ops);
-    DONE;
-  }
-  [(set_attr "type" "vector")])
-
-;; cbranch
-(define_expand "cbranch<mode>4"
-  [(set (pc)
-	(if_then_else
-	  (match_operator 0 "equality_operator"
-	    [(match_operand:VB_VLS 1 "register_operand")
-	     (match_operand:VB_VLS 2 "reg_or_0_operand")])
-	  (label_ref (match_operand 3 ""))
-	  (pc)))]
-  "TARGET_VECTOR"
-  {
-    rtx pred;
-    if (operands[2] == CONST0_RTX (<MODE>mode))
-      pred = operands[1];
-    else
-      pred = expand_binop (<MODE>mode, xor_optab, operands[1],
-			   operands[2], NULL_RTX, 0,
-			   OPTAB_DIRECT);
-    rtx reg = gen_reg_rtx (Pmode);
-    rtx cpop_ops[] = {reg, pred};
-    emit_vlmax_insn (code_for_pred_popcount (<MODE>mode, Pmode),
-		     riscv_vector::CPOP_OP, cpop_ops);
-    operands[1] = reg;
-    operands[2] = const0_rtx;
-  }
-)
-
 ;; -------------------------------------------------------------------------
 ;; - vrol.vv vror.vv
 ;; -------------------------------------------------------------------------
@@ -3070,23 +3085,3 @@
     riscv_vector::expand_strided_store (<MODE>mode, operands);
     DONE;
   })
-
-; ========
-; == Absolute difference (not including sum)
-; ========
-(define_insn_and_split "<su>abd<mode>3"
-  [(set (match_operand:VI_QH 0 "register_operand" "=vr")
-	(unspec:VI_QH
-	 [(match_operand:VI_QH 1 "register_operand" "vr")
-	  (match_operand:VI_QH 2 "register_operand" "vr")]
-	 UNSPEC_VABD))]
-  "TARGET_ZVABD && can_create_pseudo_p ()"
-  "#"
-  "&& 1"
-  [(const_int 0)]
-{
-  riscv_vector::emit_vlmax_insn (CODE_FOR_pred_vabd<su><mode>,
-				 riscv_vector::BINARY_OP, operands);
-  DONE;
-}
-[(set_attr "type" "vialu")])

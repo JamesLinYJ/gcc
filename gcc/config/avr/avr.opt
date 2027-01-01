@@ -99,6 +99,10 @@ mrelax
 Target Optimization
 Optimization. Relax branches.
 
+mprune-vectab
+Target Optimization
+Optimization. Prune AVR-LibC vector table provided relaxation is on.
+
 mpmem-wrap-around
 Target
 Make the linker relaxation machine assume that a program counter wrap-around occurs.
@@ -184,6 +188,10 @@ mfuse-move2
 Target Var(avropt_fuse_move2) Init(0) Optimization
 Optimization. Fuse some move insns after insn combine.
 
+moptimize
+Target Var(avropt_optimize) Init(0) Optimization
+Optimization. Enable avr-specific optimizations.
+
 mabsdata
 Target Mask(ABSDATA)
 Assume that all data in static storage can be accessed by LDS / STS instructions.  This option is only useful for reduced Tiny devices like ATtiny40.
@@ -195,6 +203,10 @@ Target Joined RejectNegative Var(avropt_double) Init(0) Enum(avropt_bits_e) Save
 mlong-double=
 Target Joined RejectNegative Var(avropt_long_double) Init(0) Enum(avropt_bits_e) Save
 -mlong-double=<BITS>	Use <BITS> bits wide long double type.
+
+mfp64lib
+Target Var(avropt_fp64lib) Init(0)
+Use fp64lib as IEEE double implementation instead of libf7.
 
 nodevicelib
 Driver Target RejectNegative

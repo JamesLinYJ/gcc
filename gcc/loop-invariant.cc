@@ -594,9 +594,10 @@ find_exits (class loop *loop, basic_block *body,
 	{
 	  FOR_BB_INSNS (body[i], insn)
 	    {
-	      if (CALL_P (insn)
-		  && (RTL_LOOPING_CONST_OR_PURE_CALL_P (insn)
-		      || !RTL_CONST_OR_PURE_CALL_P (insn)))
+	      auto call = dyn_cast<rtx_call_insn *> (insn);
+	      if (call
+		  && (RTL_LOOPING_CONST_OR_PURE_CALL_P (call)
+		      || !RTL_CONST_OR_PURE_CALL_P (call)))
 		{
 		  has_call = true;
 		  bitmap_set_bit (may_exit, i);
@@ -1114,6 +1115,21 @@ find_invariant_insn (rtx_insn *insn, bool always_reached, bool always_executed)
       || !check_maybe_invariant (SET_SRC (set)))
     return;
 
+  rtx pat = PATTERN (insn);
+  if (GET_CODE (pat) == PARALLEL)
+    for (int i = 0; i < XVECLEN (pat, 0); i++)
+      if (XVECEXP (pat, 0, i) != set
+	  && !check_maybe_invariant (XVECEXP (pat, 0, i)))
+	return;
+
+  /* The other registers that INSN sets or clobbers must be dead at the
+     end of the preheader.  */
+  bitmap live = DF_LR_OUT (loop_preheader_edge (curr_loop)->src);
+  FOR_EACH_INSN_DEF (ref, insn)
+    if (DF_REF_LOC (ref) != &SET_DEST (set)
+	&& bitmap_bit_p (live, DF_REF_REGNO (ref)))
+      return;
+
   /* If the insn can throw exception, we cannot move it at all without changing
      cfg.  */
   if (can_throw_internal (insn))
@@ -1213,10 +1229,11 @@ find_invariants_bb (class loop *loop, basic_block bb, bool always_reached,
 
       find_invariants_insn (insn, always_reached, always_executed);
 
+      auto call = dyn_cast<rtx_call_insn *> (insn);
       if (always_reached
-	  && CALL_P (insn)
-	  && (RTL_LOOPING_CONST_OR_PURE_CALL_P (insn)
-	      || ! RTL_CONST_OR_PURE_CALL_P (insn)))
+	  && call
+	  && (RTL_LOOPING_CONST_OR_PURE_CALL_P (call)
+	      || ! RTL_CONST_OR_PURE_CALL_P (call)))
 	always_reached = false;
     }
 }
@@ -2290,9 +2307,9 @@ move_loop_invariants (void)
      because df_process_deferred_rescans doesn't necessarily cause
      blocks to be rescanned.  */
   df_live_set_all_dirty ();
+  df_analyze ();
   if (flag_ira_loop_pressure)
     {
-      df_analyze ();
       regstat_init_n_sets_and_refs ();
       ira_set_pseudo_classes (true, dump_file);
       calculate_loop_reg_pressure ();

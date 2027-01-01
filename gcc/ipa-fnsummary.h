@@ -52,7 +52,10 @@ enum ipa_hints_vals {
   INLINE_HINT_known_hot = 128,
   /* There is builtin_constant_p dependent on parameter which is usually
      a strong hint to inline.  */
-  INLINE_HINT_builtin_constant_p = 256
+  INLINE_HINT_builtin_constant_p = 256,
+  /* Inlining or specialization makes all backedges of a loop unreachable so
+     the loop executes at most once.  */
+  INLINE_HINT_loop_not_looping = 512
 };
 
 typedef int ipa_hints;
@@ -67,6 +70,8 @@ struct agg_position_info
   HOST_WIDE_INT offset;
   bool agg_contents;
   bool by_ref;
+  bool maybe_modified;
+  bool unknown_offset;
 };
 
 /* Representation of function body size and time depending on the call
@@ -113,8 +118,10 @@ struct GTY(()) ipa_freqcounting_predicate
 {
   /* The described event happens with this frequency... */
   sreal freq;
-  /* ...when this predicate evaluates to false. */
+  /* ...when this predicate evaluates to false... */
   ipa_predicate * GTY((skip)) predicate;
+  /* ...and this predicate may evaluate to true (NULL means always true).  */
+  ipa_predicate * GTY((skip)) exec_predicate;
 };
 
 /* Function inlining information.  */
@@ -126,11 +133,13 @@ public:
   ipa_fn_summary ()
     : min_size (0),
       inlinable (false), single_caller (false),
-      fp_expressions (false), safe_to_inline_to_always_inline (0),
+      fp_expressions (false), asm_memory_clobber (false),
+      safe_to_inline_to_always_inline (0),
       target_info (0), estimated_stack_size (false),
       time (0), conds (NULL),
       size_time_table (), call_size_time_table (vNULL),
       loop_iterations (NULL), loop_strides (NULL),
+      loop_not_looping (NULL),
       builtin_constant_p_parms (vNULL),
       growth (0), scc_no (0)
   {
@@ -141,11 +150,13 @@ public:
     : min_size (s.min_size),
     inlinable (s.inlinable), single_caller (s.single_caller),
     fp_expressions (s.fp_expressions),
+    asm_memory_clobber (s.asm_memory_clobber),
     target_info (s.target_info),
     estimated_stack_size (s.estimated_stack_size),
     time (s.time), conds (s.conds), size_time_table (),
     call_size_time_table (vNULL),
     loop_iterations (s.loop_iterations), loop_strides (s.loop_strides),
+    loop_not_looping (s.loop_not_looping),
     builtin_constant_p_parms (s.builtin_constant_p_parms),
     growth (s.growth), scc_no (s.scc_no)
   {}
@@ -165,6 +176,8 @@ public:
   unsigned int single_caller : 1;
   /* True if function contains any floating point expressions.  */
   unsigned int fp_expressions : 1;
+  /* True if function contains an asm statement that clobbers memory.  */
+  unsigned int asm_memory_clobber : 1;
   /* Cache for analysis of can_early_inline_edge_p.  */
   unsigned int safe_to_inline_to_always_inline : 2;
   /* Like fp_expressions field above, but it's to hold some target specific
@@ -198,6 +211,9 @@ public:
   vec<ipa_freqcounting_predicate, va_gc> *loop_iterations;
   /* Predicates on when some loops in the function can have known strides.  */
   vec<ipa_freqcounting_predicate, va_gc> *loop_strides;
+  /* Predicates on when all backedges of some loops in the function are
+     unreachable so the loop executes at most once.  */
+  vec<ipa_freqcounting_predicate, va_gc> *loop_not_looping;
   /* Parameters tested by builtin_constant_p.  */
   vec<int, va_heap, vl_ptr> GTY((skip)) builtin_constant_p_parms;
   /* Estimated growth for inlining all copies of the function before start
@@ -348,6 +364,10 @@ struct ipa_call_estimates
   /* Frequency how often a loop with known strides is encountered.  Calculated
      with hints.  */
   sreal loops_with_known_strides;
+
+  /* Frequency how often a loop whose backedges become unreachable is
+     encountered.  Calculated with hints.  */
+  sreal loops_not_looping;
 };
 
 class ipa_cached_call_context;

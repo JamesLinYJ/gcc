@@ -35,6 +35,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "trans-const.h"
 #include "trans-descriptor.h"
 #include "dependency.h"
+#include "constructor.h"
 
 typedef struct iter_info
 {
@@ -54,6 +55,11 @@ typedef struct forall_info
   tree maskindex;
   int nvar;
   tree size;
+  /* For a nested FORALL, a TREE_LIST of the variables that hold limits and
+     strides (TREE_PURPOSE) and the elements that they are loaded from
+     (TREE_VALUE), and the index of these elements.  */
+  tree saved_limits;
+  tree limitindex;
   struct forall_info  *prev_nest;
   bool do_concurrent;
 }
@@ -836,7 +842,7 @@ gfc_trans_sync_stat (struct sync_stat *sync_stat, gfc_se *se, tree *stat,
 	  *stat = build_fold_addr_expr (tstat);
 	}
       else
-	*stat = build_fold_addr_expr (argse.expr);
+	*stat = gfc_build_addr_expr (NULL_TREE, argse.expr);
     }
   else
     *stat = null_pointer_node;
@@ -2063,8 +2069,7 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
       gfc_se init;
       gcc_assert (GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (sym->backend_decl)));
       gfc_init_se (&init, NULL);
-      gfc_conv_subref_array_arg (&init, e, false, INTENT_INOUT,
-				 sym && sym->attr.pointer);
+      gfc_conv_subref_array_arg (&init, e, false, INTENT_INOUT);
       init.expr = build_fold_indirect_ref_loc (input_location, init.expr);
       gfc_add_modify (&init.pre, sym->backend_decl, init.expr);
       gfc_add_init_cleanup (block, gfc_finish_block (&init.pre),
@@ -2257,8 +2262,14 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 	  /* Needed to get/set the _len component below.  */
 	  target_expr = se.expr;
 
+	  /* Only a SELECT RANK name, whose selector is assumed rank, can be
+	     allocated or pointer-assigned (F2023:11.1.3.3, 11.1.10.3), so
+	     only its container is copied back to the selector.  */
+	  bool copyback = e->rank == -1;
+
 	  /* Obtain a temporary class container for the result.  */
-	  gfc_conv_class_to_class (&se, e, sym->ts, false, true, false, false);
+	  gfc_conv_class_to_class (&se, e, sym->ts, false, copyback, false,
+				   false);
 	  se.expr = build_fold_indirect_ref_loc (input_location, se.expr);
 
 	  desc = gfc_class_data_get (se.expr);
@@ -2273,9 +2284,13 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 		   descriptor to get the target_expr.  */
 		target_expr =
 		    GFC_DECL_SAVED_DESCRIPTOR (e->symtree->n.sym->backend_decl);
-	      else
+	      else if (TREE_CODE (target_expr) == COMPONENT_REF)
 		/* Strip the _data component from the target_expr.  */
 		target_expr = TREE_OPERAND (target_expr, 0);
+	      else
+		/* An array section selector yields a bare descriptor; get the
+		   class container from the selector expression.  */
+		target_expr = gfc_get_class_from_gfc_expr (e);
 	      /* Add a reference to the _len comp to the target expr.  */
 	      tmp = gfc_class_len_get (target_expr);
 	      /* Get the component-ref for the temp structure's _len comp.  */
@@ -2285,8 +2300,9 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 			      fold_convert (TREE_TYPE (charlen), tmp));
 	      /* and the opposite way at the end of the block, to hand changes
 		 on the string length back.  */
-	      gfc_add_modify (&se.post, tmp,
-			      fold_convert (TREE_TYPE (tmp), charlen));
+	      if (copyback)
+		gfc_add_modify (&se.post, tmp,
+				fold_convert (TREE_TYPE (tmp), charlen));
 	      /* Length assignment done, prevent adding it again below.  */
 	      need_len_assign = false;
 	    }
@@ -2353,10 +2369,15 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 	      /* F2018:19.5.1.6 "If a selector has the POINTER attribute,
 		 it shall be associated; the associate name is associated
 		 with the target of the pointer and does not have the
-		 POINTER attribute."  */
+		 POINTER attribute."  A container of another declared type
+		 is copied too, since its pointer fields have other types.  */
 	      if (e->rank == 0 && ctree
 		  && (!GFC_CLASS_TYPE_P (TREE_TYPE (se.expr))
-		      || CLASS_DATA (e)->attr.class_pointer))
+		      || CLASS_DATA (e)->attr.class_pointer
+		      || (!CLASS_DATA (e)->attr.codimension
+			  && !gfc_compare_derived_types (
+				CLASS_DATA (e)->ts.u.derived,
+				CLASS_DATA (sym)->ts.u.derived))))
 		{
 		  tree stmp;
 		  tree dtmp;
@@ -2543,6 +2564,21 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 				gfc_finish_block (&se.post));
 	}
     }
+
+  /* OpenMP lowering needs the size of a scalar CHARACTER associate name
+     of variable length in a variable, as for a dummy.  */
+  if (sym->ts.type == BT_CHARACTER
+      && !sym->attr.dimension
+      && sym->backend_decl
+      && POINTER_TYPE_P (TREE_TYPE (sym->backend_decl)))
+    {
+      stmtblock_t sizes;
+      gfc_init_block (&sizes);
+      gfc_trans_vla_type_sizes (sym, &sizes);
+      /* After the length is set.  */
+      gfc_add_init_cleanup (block, gfc_finish_block (&sizes), NULL_TREE,
+			    true);
+    }
 }
 
 
@@ -2624,7 +2660,8 @@ gfc_trans_block_construct (gfc_code* code)
 
 static tree
 gfc_trans_simple_do (gfc_code * code, stmtblock_t *pblock, tree dovar,
-		     tree from, tree to, tree step, tree exit_cond)
+		     tree from, tree to, tree step, tree exit_cond,
+		     tree set_index = NULL_TREE)
 {
   stmtblock_t body;
   tree type;
@@ -2720,6 +2757,9 @@ gfc_trans_simple_do (gfc_code * code, stmtblock_t *pblock, tree dovar,
 			       "Loop iterates infinitely");
     }
 
+  if (set_index)
+    gfc_add_expr_to_block (&body, set_index);
+
   /* Main loop body.  */
   tmp = gfc_trans_code_cond (code->block->next, exit_cond);
   gfc_add_expr_to_block (&body, tmp);
@@ -2759,6 +2799,104 @@ gfc_trans_simple_do (gfc_code * code, stmtblock_t *pblock, tree dovar,
 
   return gfc_finish_block (pblock);
 }
+
+/* Return the iteration count minus one of the nonempty loop from FROM to TO
+   by STEP, which is negative if NEG and else positive, in the unsigned type
+   UTYPE.  The distance from FROM to TO cannot always be represented in their
+   signed type, thus use unsigned arithmetic, also to avoid any undefined
+   overflow issues.  */
+
+static tree
+gfc_loop_countm1_expr (tree from, tree to, tree step, tree utype, bool neg,
+		       location_t loc)
+{
+  tree tou = fold_convert (utype, to);
+  tree fromu = fold_convert (utype, from);
+  tree stepu = fold_convert (utype, step);
+
+  /* countm1 = ((unsigned)from - (unsigned)to) / -(unsigned)step  */
+  if (neg)
+    return fold_build2_loc (loc, TRUNC_DIV_EXPR, utype,
+			    fold_build2_loc (loc, MINUS_EXPR, utype,
+					     fromu, tou),
+			    fold_build1_loc (loc, NEGATE_EXPR, utype, stepu));
+
+  /* countm1 = ((unsigned)to - (unsigned)from) / (unsigned)step  */
+  return fold_build2_loc (loc, TRUNC_DIV_EXPR, utype,
+			  fold_build2_loc (loc, MINUS_EXPR, utype, tou, fromu),
+			  stepu);
+}
+
+
+/* Return the iteration count, in TYPE, of the loop from FROM to TO by
+   STEP.  */
+
+tree
+gfc_loop_count_expr (tree from, tree to, tree step, tree type, location_t loc)
+{
+  tree utype = unsigned_type_for (TREE_TYPE (from));
+  tree neg = fold_build2_loc (loc, LT_EXPR, logical_type_node, step,
+			      build_int_cst (TREE_TYPE (step), 0));
+  tree empty
+    = fold_build3_loc (loc, COND_EXPR, logical_type_node, neg,
+		       fold_build2_loc (loc, GT_EXPR, logical_type_node,
+					to, from),
+		       fold_build2_loc (loc, LT_EXPR, logical_type_node,
+					to, from));
+  tree countm1
+    = fold_build3_loc (loc, COND_EXPR, utype, neg,
+		       gfc_loop_countm1_expr (from, to, step, utype, true, loc),
+		       gfc_loop_countm1_expr (from, to, step, utype, false,
+					      loc));
+  tree count = fold_build2_loc (loc, PLUS_EXPR, type,
+				fold_convert (type, countm1),
+				build_one_cst (type));
+  return fold_build3_loc (loc, COND_EXPR, type, empty, build_zero_cst (type),
+			  count);
+}
+
+
+/* Add to BLOCK the code that jumps to EXIT_LABEL if the loop from FROM to
+   TO by STEP, all of one integer type, has no iteration, and otherwise sets
+   COUNTM1, of the corresponding unsigned type, to the iteration count minus
+   one.  */
+
+static void
+gfc_trans_loop_countm1 (stmtblock_t *block, tree countm1, tree from, tree to,
+			tree step, tree exit_label, location_t loc)
+{
+  tree utype = TREE_TYPE (countm1);
+  tree tmp, pos, neg, tmp2;
+
+  /* For a positive step, when to < from, exit, otherwise compute
+     countm1.  */
+  tmp = fold_build2_loc (loc, LT_EXPR, logical_type_node, to, from);
+  tmp2 = gfc_loop_countm1_expr (from, to, step, utype, false, loc);
+  pos = build2 (COMPOUND_EXPR, void_type_node,
+		fold_build2 (MODIFY_EXPR, void_type_node, countm1, tmp2),
+		build3_loc (loc, COND_EXPR, void_type_node,
+			    gfc_unlikely (tmp, PRED_FORTRAN_LOOP_PREHEADER),
+			    build1_loc (loc, GOTO_EXPR, void_type_node,
+					exit_label), NULL_TREE));
+
+  /* For a negative step, when to > from, exit, otherwise compute
+     countm1.  */
+  tmp = fold_build2_loc (loc, GT_EXPR, logical_type_node, to, from);
+  tmp2 = gfc_loop_countm1_expr (from, to, step, utype, true, loc);
+  neg = build2 (COMPOUND_EXPR, void_type_node,
+		fold_build2 (MODIFY_EXPR, void_type_node, countm1, tmp2),
+		build3_loc (loc, COND_EXPR, void_type_node,
+			    gfc_unlikely (tmp, PRED_FORTRAN_LOOP_PREHEADER),
+			    build1_loc (loc, GOTO_EXPR, void_type_node,
+					exit_label), NULL_TREE));
+
+  tmp = fold_build2_loc (loc, LT_EXPR, logical_type_node, step,
+			 build_int_cst (TREE_TYPE (step), 0));
+  tmp = fold_build3_loc (loc, COND_EXPR, void_type_node, tmp, neg, pos);
+
+  gfc_add_expr_to_block (block, tmp);
+}
+
 
 /* Translate the DO construct.  This obviously is one of the most
    important ones to get right with any compiler, but especially
@@ -2849,6 +2987,27 @@ gfc_trans_do (gfc_code * code, tree exit_cond)
 			       "DO step value is zero");
     }
 
+  /* Count the iterations if an index-name could overflow.  */
+  if (code->ext.iterator->index_name)
+    if (tree count_type = gfc_index_counter_type (from, to, step))
+      {
+	tree last = gfc_loop_count_expr (from, to, step, count_type, loc);
+	last = fold_build2_loc (loc, MINUS_EXPR, count_type, last,
+				build_one_cst (count_type));
+	last = gfc_evaluate_now (last, &block);
+	tree count = gfc_create_var (count_type, "count");
+	utype = unsigned_type_for (type);
+	tmp = fold_build2_loc (loc, MULT_EXPR, utype,
+			       fold_convert (utype, count),
+			       fold_convert (utype, step));
+	tmp = fold_build2_loc (loc, PLUS_EXPR, utype,
+			       fold_convert (utype, from), tmp);
+	tmp = build2_v (MODIFY_EXPR, dovar, fold_convert (type, tmp));
+	return gfc_trans_simple_do (code, &block, count,
+				    build_zero_cst (count_type), last,
+				    build_one_cst (count_type), exit_cond, tmp);
+      }
+
   /* Special case simple loops.  */
   if (TREE_CODE (type) == INTEGER_TYPE
       && (integer_onep (step)
@@ -2898,52 +3057,7 @@ gfc_trans_do (gfc_code * code, tree exit_cond)
    */
 
   if (TREE_CODE (type) == INTEGER_TYPE)
-    {
-      tree pos, neg, tou, fromu, stepu, tmp2;
-
-      /* The distance from FROM to TO cannot always be represented in a signed
-         type, thus use unsigned arithmetic, also to avoid any undefined
-	 overflow issues.  */
-      tou = fold_convert (utype, to);
-      fromu = fold_convert (utype, from);
-      stepu = fold_convert (utype, step);
-
-      /* For a positive step, when to < from, exit, otherwise compute
-         countm1 = ((unsigned)to - (unsigned)from) / (unsigned)step  */
-      tmp = fold_build2_loc (loc, LT_EXPR, logical_type_node, to, from);
-      tmp2 = fold_build2_loc (loc, TRUNC_DIV_EXPR, utype,
-			      fold_build2_loc (loc, MINUS_EXPR, utype,
-					       tou, fromu),
-			      stepu);
-      pos = build2 (COMPOUND_EXPR, void_type_node,
-		    fold_build2 (MODIFY_EXPR, void_type_node,
-				 countm1, tmp2),
-		    build3_loc (loc, COND_EXPR, void_type_node,
-				gfc_unlikely (tmp, PRED_FORTRAN_LOOP_PREHEADER),
-				build1_loc (loc, GOTO_EXPR, void_type_node,
-					    exit_label), NULL_TREE));
-
-      /* For a negative step, when to > from, exit, otherwise compute
-         countm1 = ((unsigned)from - (unsigned)to) / -(unsigned)step  */
-      tmp = fold_build2_loc (loc, GT_EXPR, logical_type_node, to, from);
-      tmp2 = fold_build2_loc (loc, TRUNC_DIV_EXPR, utype,
-			      fold_build2_loc (loc, MINUS_EXPR, utype,
-					       fromu, tou),
-			      fold_build1_loc (loc, NEGATE_EXPR, utype, stepu));
-      neg = build2 (COMPOUND_EXPR, void_type_node,
-		    fold_build2 (MODIFY_EXPR, void_type_node,
-				 countm1, tmp2),
-		    build3_loc (loc, COND_EXPR, void_type_node,
-				gfc_unlikely (tmp, PRED_FORTRAN_LOOP_PREHEADER),
-				build1_loc (loc, GOTO_EXPR, void_type_node,
-					    exit_label), NULL_TREE));
-
-      tmp = fold_build2_loc (loc, LT_EXPR, logical_type_node, step,
-			     build_int_cst (TREE_TYPE (step), 0));
-      tmp = fold_build3_loc (loc, COND_EXPR, void_type_node, tmp, neg, pos);
-
-      gfc_add_expr_to_block (&block, tmp);
-    }
+    gfc_trans_loop_countm1 (&block, countm1, from, to, step, exit_label, loc);
   else
     {
       tree pos_step;
@@ -4158,7 +4272,7 @@ forall_make_variable_temp (gfc_code *c, stmtblock_t *pre, stmtblock_t *post)
   if (old_sym->attr.dimension)
     {
       gfc_init_se (&tse, NULL);
-      gfc_conv_subref_array_arg (&tse, e, 0, INTENT_IN, false);
+      gfc_conv_subref_array_arg (&tse, e, 0, INTENT_IN);
       gfc_add_block_to_block (pre, &tse.pre);
       gfc_add_block_to_block (post, &tse.post);
       tse.expr = build_fold_indirect_ref_loc (input_location, tse.expr);
@@ -4290,24 +4404,68 @@ cleanup_forall_symtrees (gfc_code *c)
 }
 
 
+/* Return the constant A CODE B if it is known and fits the type of A, and
+   else NULL_TREE.  */
+
+static tree
+gfc_index_const_binop (enum tree_code code, tree a, tree b)
+{
+  if (TREE_CODE (a) != INTEGER_CST || TREE_CODE (b) != INTEGER_CST)
+    return NULL_TREE;
+
+  tree t = const_binop (code, TREE_TYPE (a), a, b);
+  return t && !TREE_OVERFLOW (t) ? t : NULL_TREE;
+}
+
+
+/* Return the type of the counter to use for the loop over an index-name
+   from FROM to TO by STEP, or NULL_TREE if the limits are constants that
+   allow the index itself to control the loop.  */
+
+tree
+gfc_index_counter_type (tree from, tree to, tree step)
+{
+  if (TREE_CODE (from) == INTEGER_CST)
+    {
+      tree last = gfc_index_const_binop (PLUS_EXPR, to, step);
+      tree diff = last ? gfc_index_const_binop (MINUS_EXPR, last, from) : NULL;
+      /* The division overflows for the lowest DIFF and a STEP of -1.  */
+      if (diff && gfc_index_const_binop (TRUNC_DIV_EXPR, diff, step))
+	return NULL_TREE;
+    }
+  return (TYPE_PRECISION (TREE_TYPE (from)) < TYPE_PRECISION (integer_type_node)
+	  ? integer_type_node : gfc_get_int_type (8));
+}
+
+
 /* Generate the loops for a FORALL block, specified by FORALL_TMP.  BODY
    is the contents of the FORALL block/stmt to be iterated.  MASK_FLAG
    indicates whether we should generate code to test the FORALLs mask
    array.  OUTER is the loop header to be used for initializing mask
    indices.
 
-   The generated loop format is:
-    count = (end - start + step) / step
+   The generated loop format is, if end + step is known not to overflow:
+    if (<no iterations>)
+      goto end_of_loop
+    count = <number of iterations>
     loopvar = start
     while (1)
       {
-        if (count <=0 )
-          goto end_of_loop
-        <body>
-        loopvar += step
-        count --
+	if (count == 0)
+	  goto end_of_loop
+	count --
+	<body>
+	loopvar += step
       }
-    end_of_loop:  */
+    end_of_loop:
+
+   Else, if start - step is known not to overflow, loopvar starts at that
+   value and is incremented before the body.  Else a separate index of a type
+   that cannot overflow is incremented instead, and loopvar is set from it
+   before the body.  If that type is wider and the sign of step is known, the
+   index is compared with end instead of using a count, which shows the
+   optimizers that it fits loopvar.  The exit test always comes first, because
+   the vectorizer needs an empty latch.  */
 
 static tree
 gfc_trans_forall_loop (forall_info *forall_tmp, tree body,
@@ -4317,6 +4475,7 @@ gfc_trans_forall_loop (forall_info *forall_tmp, tree body,
   tree tmp;
   tree cond;
   stmtblock_t block;
+  stmtblock_t iteration;
   tree exit_label;
   tree count;
   tree var, start, end, step;
@@ -4338,15 +4497,60 @@ gfc_trans_forall_loop (forall_info *forall_tmp, tree body,
       exit_label = gfc_build_label_decl (NULL_TREE);
       TREE_USED (exit_label) = 1;
 
-      /* The loop counter.  */
-      count = gfc_create_var (TREE_TYPE (var), "count");
+      /* The loop counter, unsigned since the distance from START to END may
+	 not fit the type of VAR.  */
+      tree type = TREE_TYPE (var);
+      tree count_type = unsigned_type_for (type);
+      tree index = var;
+      tree limit = NULL_TREE;
+
+      tree last = gfc_index_const_binop (PLUS_EXPR, end, step);
+      tree first
+	= last ? NULL_TREE : gfc_index_const_binop (MINUS_EXPR, start, step);
+      if (!last && !first)
+	{
+	  /* Array references vectorize best with a signed index as wide as an
+	     address, or an unsigned one if VAR has that width already.  */
+	  tree index_type = count_type;
+	  if (TYPE_PRECISION (type) < TYPE_PRECISION (gfc_array_index_type))
+	    {
+	      index_type = gfc_array_index_type;
+	      count_type = unsigned_type_for (index_type);
+	      if (TREE_CODE (step) == INTEGER_CST)
+		limit = gfc_create_var (index_type, "limit");
+	    }
+	  else if (TYPE_PRECISION (type) < 64)
+	    /* All values of TYPE are one more than its unsigned type holds.  */
+	    count_type = unsigned_type_for (gfc_get_int_type (8));
+	  index = gfc_create_var (index_type, "index");
+	}
+      count = limit ? NULL_TREE : gfc_create_var (count_type, "count");
 
       /* The body of the loop.  */
+      gfc_init_block (&iteration);
+      gfc_add_expr_to_block (&iteration, body);
+
+      /* Advance to the next mask element.  Only do this for the
+	 innermost loop.  */
+      if (n == 0 && mask_flag && forall_tmp->mask)
+	{
+	  tree maskindex = forall_tmp->maskindex;
+	  tmp = fold_build2_loc (input_location, PLUS_EXPR, gfc_array_index_type,
+				 maskindex, gfc_index_one_node);
+	  gfc_add_modify (&iteration, maskindex, tmp);
+	}
+      body = gfc_finish_block (&iteration);
+
       gfc_init_block (&block);
 
       /* The exit condition.  */
-      cond = fold_build2_loc (input_location, LE_EXPR, logical_type_node,
-			      count, build_int_cst (TREE_TYPE (count), 0));
+      if (limit)
+	cond = fold_build2_loc (input_location,
+				tree_int_cst_sgn (step) < 0 ? LT_EXPR : GT_EXPR,
+				logical_type_node, index, limit);
+      else
+	cond = fold_build2_loc (input_location, EQ_EXPR, logical_type_node,
+				count, build_int_cst (TREE_TYPE (count), 0));
 
       /* PR 83064 means that we cannot use annot_expr_parallel_kind until
        the autoparallelizer can handle this.  */
@@ -4379,44 +4583,46 @@ gfc_trans_forall_loop (forall_info *forall_tmp, tree body,
 			     cond, tmp, build_empty_stmt (input_location));
       gfc_add_expr_to_block (&block, tmp);
 
-      /* The main loop body.  */
-      gfc_add_expr_to_block (&block, body);
-
-      /* Increment the loop variable.  */
-      tmp = fold_build2_loc (input_location, PLUS_EXPR, TREE_TYPE (var), var,
-			     step);
-      gfc_add_modify (&block, var, tmp);
-
-      /* Advance to the next mask element.  Only do this for the
-	 innermost loop.  */
-      if (n == 0 && mask_flag && forall_tmp->mask)
+      /* Decrement the loop counter.  */
+      if (count)
 	{
-	  tree maskindex = forall_tmp->maskindex;
-	  tmp = fold_build2_loc (input_location, PLUS_EXPR, gfc_array_index_type,
-				 maskindex, gfc_index_one_node);
-	  gfc_add_modify (&block, maskindex, tmp);
+	  tmp = fold_build2_loc (input_location, MINUS_EXPR, TREE_TYPE (count),
+				 count, build_int_cst (TREE_TYPE (count), 1));
+	  gfc_add_modify (&block, count, tmp);
 	}
 
-      /* Decrement the loop counter.  */
-      tmp = fold_build2_loc (input_location, MINUS_EXPR, TREE_TYPE (var), count,
-			     build_int_cst (TREE_TYPE (var), 1));
-      gfc_add_modify (&block, count, tmp);
+      if (index != var)
+	gfc_add_modify (&block, var, fold_convert (type, index));
+      if (!first)
+	gfc_add_expr_to_block (&block, body);
+
+      /* Increment the loop variable or index.  */
+      tmp = fold_build2_loc (input_location, PLUS_EXPR, TREE_TYPE (index),
+			     index, fold_convert (TREE_TYPE (index), step));
+      gfc_add_modify (&block, index, tmp);
+
+      if (first)
+	gfc_add_expr_to_block (&block, body);
 
       body = gfc_finish_block (&block);
 
-      /* Loop var initialization.  */
+      /* Loop var and counter initialization.  */
       gfc_init_block (&block);
       gfc_add_modify (&block, var, start);
-
-
-      /* Initialize the loop counter.  */
-      tmp = fold_build2_loc (input_location, MINUS_EXPR, TREE_TYPE (var), step,
-			     start);
-      tmp = fold_build2_loc (input_location, PLUS_EXPR, TREE_TYPE (var), end,
-			     tmp);
-      tmp = fold_build2_loc (input_location, TRUNC_DIV_EXPR, TREE_TYPE (var),
-			     tmp, step);
-      gfc_add_modify (&block, count, tmp);
+      if (limit)
+	gfc_add_modify (&block, limit, fold_convert (TREE_TYPE (limit), end));
+      else
+	{
+	  gfc_trans_loop_countm1 (&block, count, var, end, step, exit_label,
+				  input_location);
+	  tmp = fold_build2_loc (input_location, PLUS_EXPR, TREE_TYPE (count),
+				 count, build_int_cst (TREE_TYPE (count), 1));
+	  gfc_add_modify (&block, count, tmp);
+	}
+      if (first)
+	gfc_add_modify (&block, var, first);
+      else if (index != var)
+	gfc_add_modify (&block, index, fold_convert (TREE_TYPE (index), var));
 
       /* The loop expression.  */
       tmp = build1_v (LOOP_EXPR, body);
@@ -4430,6 +4636,24 @@ gfc_trans_forall_loop (forall_info *forall_tmp, tree body,
       iter = iter->next;
     }
   return body;
+}
+
+
+/* Add to BLOCK the code that loads the limits and strides that were saved for
+   the current iteration of the FORALLs around INFO.  */
+
+static void
+gfc_load_forall_limits (forall_info *info, stmtblock_t *block)
+{
+  if (!info->saved_limits)
+    return;
+
+  for (tree t = info->saved_limits; t; t = TREE_CHAIN (t))
+    gfc_add_modify (block, TREE_PURPOSE (t), unshare_expr (TREE_VALUE (t)));
+  gfc_add_modify (block, info->limitindex,
+		  fold_build2_loc (input_location, PLUS_EXPR,
+				   gfc_array_index_type, info->limitindex,
+				   gfc_index_one_node));
 }
 
 
@@ -4467,6 +4691,15 @@ gfc_trans_nested_forall_loop (forall_info * nested_forall_info, tree body,
             }
         }
       body = gfc_trans_forall_loop (forall_tmp, body, mask_flag, &header);
+      if (forall_tmp->saved_limits)
+	{
+	  stmtblock_t block;
+	  gfc_add_modify (&header, forall_tmp->limitindex, gfc_index_zero_node);
+	  gfc_init_block (&block);
+	  gfc_load_forall_limits (forall_tmp, &block);
+	  gfc_add_expr_to_block (&block, body);
+	  body = gfc_finish_block (&block);
+	}
       forall_tmp = forall_tmp->prev_nest;
       mask_flag = 1;
     }
@@ -5207,8 +5440,16 @@ gfc_trans_pointer_assign_need_temp (gfc_expr * expr1, gfc_expr * expr2,
 struct symbol_and_tree_t
 {
   gfc_symbol *sym;
+  gfc_symbol *result;
+  gfc_array_spec *as;
+  gfc_charlen *cl;
+  tree cl_decl;
+  tree cl_passed;
+  const char *module;
   gfc_expr *value;
+  gfc_association_list *assoc;
   tree decl;
+  tree cleanup;
   symbol_attribute attr;
 };
 
@@ -5234,9 +5475,25 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
     {
       for (unsigned i = 0; i < saved_decls->size (); i++)
 	{
+	  if ((*saved_decls)[i].cleanup)
+	    gfc_add_expr_to_block (body, (*saved_decls)[i].cleanup);
 	  (*saved_decls)[i].sym->backend_decl = (*saved_decls)[i].decl;
 	  (*saved_decls)[i].sym->attr = (*saved_decls)[i].attr;
+	  (*saved_decls)[i].sym->result = (*saved_decls)[i].result;
+	  (*saved_decls)[i].sym->module = (*saved_decls)[i].module;
 	  (*saved_decls)[i].sym->value = (*saved_decls)[i].value;
+	  (*saved_decls)[i].sym->assoc = (*saved_decls)[i].assoc;
+	  if ((*saved_decls)[i].sym->as != (*saved_decls)[i].as)
+	    {
+	      gfc_free_array_spec ((*saved_decls)[i].sym->as);
+	      (*saved_decls)[i].sym->as = (*saved_decls)[i].as;
+	    }
+	  if ((*saved_decls)[i].cl)
+	    {
+	      (*saved_decls)[i].cl->backend_decl = (*saved_decls)[i].cl_decl;
+	      (*saved_decls)[i].cl->passed_length
+		= (*saved_decls)[i].cl_passed;
+	    }
 	}
       return;
     }
@@ -5248,7 +5505,9 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	 el; el = el->next)
       {
 	gfc_symbol *outer_sym = el->expr->symtree->n.sym;
-	if (!outer_sym->backend_decl)
+	/* A host dummy seen first from a contained procedure is not yet
+	   finished; its string length and bounds belong to the host.  */
+	if (!outer_sym->backend_decl || outer_sym->attr.dummy)
 	  outer_sym->backend_decl = gfc_get_symbol_decl (outer_sym);
 	cnt++;
       }
@@ -5271,19 +5530,31 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	gfc_symbol *sym = el->expr->symtree->n.sym;
 	(*saved_decls)[cnt].sym = sym;
 	(*saved_decls)[cnt].attr = sym->attr;
+	(*saved_decls)[cnt].result = sym->result;
+	(*saved_decls)[cnt].module = sym->module;
 	(*saved_decls)[cnt].value = sym->value;
+	(*saved_decls)[cnt].assoc = sym->assoc;
+	(*saved_decls)[cnt].as = sym->as;
 	(*saved_decls)[cnt].decl = sym->backend_decl;
-
-	if (sym->attr.dimension && sym->as->type == AS_ASSUMED_SHAPE)
-	  {
-	    gfc_error ("Sorry, %s specifier at %L for assumed-size array %qs "
-		       "is not yet supported",
-		       type == LOCALITY_LOCAL ? "LOCAL" : "LOCAL_INIT",
-		       &el->expr->where, sym->name);
-	    continue;
-	  }
+	(*saved_decls)[cnt].cleanup = NULL_TREE;
+	(*saved_decls)[cnt].cl = NULL;
 
 	gfc_symbol outer_sym = *sym;
+	bool fn_result = sym->attr.function && sym->result == sym;
+	bool result_var = fn_result || sym->attr.result;
+
+	/* The outer result decl also puts a string length decl that
+	   create_function_arglist made into function scope.  */
+	tree outer_decl = sym->backend_decl;
+	if (fn_result)
+	  {
+	    tree parent_decl = DECL_CONTEXT (current_function_decl);
+	    int parent_flag = (sym->backend_decl == parent_decl
+			       || (sym->attr.entry
+				   && sym->ns->proc_name->backend_decl
+				      == parent_decl));
+	    outer_decl = gfc_get_fake_result_decl (sym, parent_flag);
+	  }
 
 	/* Create the inner local variable.  */
 	sym->backend_decl = NULL;
@@ -5292,20 +5563,168 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	sym->attr.value = 0;
 	sym->attr.dummy = 0;
 	sym->attr.optional = 0;
+	sym->attr.use_assoc = 0;
+	sym->attr.used_in_submodule = 0;
+	sym->attr.is_bind_c = 0;
+	sym->attr.data = 0;
+	sym->attr.ext_attr &= ~(1 << EXT_ATTR_WEAK);
+	sym->attr.omp_declare_target = 0;
+	sym->attr.omp_declare_target_link = 0;
+	sym->attr.omp_declare_target_local = 0;
+	sym->attr.omp_groupprivate = 0;
+	sym->attr.omp_allocate = 0;
+	sym->attr.oacc_declare_create = 0;
+	sym->attr.oacc_declare_copyin = 0;
+	sym->attr.oacc_declare_deviceptr = 0;
+	sym->attr.oacc_declare_device_resident = 0;
+	sym->attr.oacc_declare_link = 0;
+	/* F2018 11.1.7.5: the copy does not have the SAVE attribute.  */
+	sym->attr.automatic = 1;
+	sym->module = NULL;
+	/* The copy of an associate name is a variable of its own.  Only a
+	   SELECT RANK name can be a pointer; for others these attributes tell
+	   how the selector is addressed.  */
+	if (sym->assoc && !sym->attr.select_rank_temporary)
+	  {
+	    sym->attr.pointer = 0;
+	    sym->attr.allocatable = 0;
+	    sym->attr.subref_array_pointer = 0;
+	  }
+	sym->assoc = NULL;
+	sym->attr.associate_var = 0;
+	sym->attr.select_type_temporary = 0;
+	sym->attr.select_rank_temporary = 0;
+
+	/* The copy of an assumed-shape array, or of an explicit-shape array
+	   with nonconstant bounds, is a packed automatic array whose bounds
+	   are set from the outer array below.  The outer array of a function
+	   result need not be packed.  */
+	bool assumed_shape = (sym->attr.dimension
+			      && !sym->attr.pointer
+			      && (sym->as->type == AS_ASSUMED_SHAPE
+				  || outer_sym.assoc
+				  || (sym->as->type == AS_EXPLICIT
+				      && !gfc_is_compile_time_shape (sym->as))));
+	if (assumed_shape)
+	  {
+	    sym->as = gfc_get_array_spec ();
+	    sym->as->rank = outer_sym.as->rank;
+	    sym->as->type = AS_EXPLICIT;
+	  }
+
+	/* A deferred-length pointer copy gets its own string length; the
+	   length of an associate name cannot change.  The expressions of the
+	   body share the charlen, so its decls are swapped; OUTER_CL keeps the
+	   outer ones for LOCAL_INIT.  */
+	bool deferred_len = (sym->ts.type == BT_CHARACTER && sym->ts.deferred
+			     && sym->attr.pointer);
+	gfc_charlen outer_cl;
+	if (deferred_len)
+	  {
+	    gfc_charlen *cl = sym->ts.u.cl;
+	    (*saved_decls)[cnt].cl = cl;
+	    (*saved_decls)[cnt].cl_decl = cl->backend_decl;
+	    (*saved_decls)[cnt].cl_passed = cl->passed_length;
+	    outer_cl = *cl;
+	    outer_sym.ts.u.cl = &outer_cl;
+	    cl->backend_decl = NULL_TREE;
+	    cl->passed_length = NULL_TREE;
+	  }
+
+	/* The local copy of a function result is an ordinary variable.  */
+	if (result_var)
+	  {
+	    sym->attr.flavor = FL_VARIABLE;
+	    sym->attr.function = 0;
+	    sym->attr.result = 0;
+	    sym->result = NULL;
+	  }
 
 	{
 	  /* Slightly ugly hack for adding the decl via add_decl_as_local. */
-	  gfc_symbol dummy_block_sym;
+	  gfc_symbol dummy_block_sym = {};
 	  dummy_block_sym.attr.flavor = FL_LABEL;
+	  dummy_block_sym.tlink = &dummy_block_sym;
 	  gfc_symbol *saved_proc_name = sym->ns->proc_name;
+	  gfc_symbol *saved_tlink = sym->tlink;
 	  sym->ns->proc_name = &dummy_block_sym;
 
-	  gfc_get_symbol_decl (sym);
-	  DECL_SOURCE_LOCATION (sym->backend_decl)
-	    = gfc_get_location (&el->expr->where);
+	  tree decl = gfc_get_symbol_decl (sym);
+	  DECL_SOURCE_LOCATION (decl) = gfc_get_location (&el->expr->where);
 
+	  /* F2023 11.1.7.5: the copy has the bounds of the outer array.  */
+	  if (assumed_shape)
+	    {
+	      tree type = TREE_TYPE (decl);
+	      for (int n = 0; n < sym->as->rank; n++)
+		{
+		  gfc_add_modify (body, GFC_TYPE_ARRAY_LBOUND (type, n),
+				  gfc_conv_array_lbound (outer_decl, n));
+		  gfc_add_modify (body, GFC_TYPE_ARRAY_UBOUND (type, n),
+				  gfc_conv_array_ubound (outer_decl, n));
+		}
+	      /* The outer variable shares the string length; do not evaluate
+		 it again.  */
+	      gfc_charlen *cl = (sym->ts.type == BT_CHARACTER
+				 ? sym->ts.u.cl : NULL);
+	      gfc_expr *length = cl ? cl->length : NULL;
+	      if (cl)
+		cl->length = NULL;
+	      gfc_wrapped_block alloc;
+	      gfc_start_wrapped_block (&alloc, NULL_TREE);
+	      gfc_trans_auto_array_allocation (decl, sym, &alloc);
+	      if (cl)
+		cl->length = length;
+	      gfc_add_expr_to_block (body, alloc.init);
+	      (*saved_decls)[cnt].cleanup = alloc.cleanup;
+	    }
+
+	  /* The copy is set up here, not by gfc_trans_deferred_vars.  */
+	  sym->tlink = saved_tlink;
 	  sym->ns->proc_name = saved_proc_name;
 	}
+
+	/* A variable-length string is allocated by its DECL_EXPR.  */
+	tree decl = sym->backend_decl;
+	if (sym->ts.type == BT_CHARACTER
+	    && !sym->attr.pointer
+	    && !INTEGER_CST_P (sym->ts.u.cl->backend_decl)
+	    && !POINTER_TYPE_P (TREE_TYPE (decl)))
+	  {
+	    gfc_trans_vla_type_sizes (sym, body);
+	    gfc_add_expr_to_block (body,
+				   build1_loc (input_location, DECL_EXPR,
+					       TREE_TYPE (sym->backend_decl),
+					       sym->backend_decl));
+	  }
+
+	/* A heap-allocated array copy takes the type, and with it the
+	   bounds, of the outer array and gets new data each iteration.  */
+	if (!assumed_shape
+	    && POINTER_TYPE_P (TREE_TYPE (decl))
+	    && GFC_ARRAY_TYPE_P (TREE_TYPE (decl))
+	    && outer_decl
+	    && POINTER_TYPE_P (TREE_TYPE (outer_decl))
+	    && GFC_ARRAY_TYPE_P (TREE_TYPE (outer_decl)))
+	  {
+	    tree ptype = TREE_TYPE (outer_decl);
+	    tree etype = gfc_get_element_type (TREE_TYPE (ptype));
+	    tree nelem = fold_convert (gfc_array_index_type,
+				       GFC_TYPE_ARRAY_SIZE (ptype));
+	    tree size = fold_build2_loc (input_location, MULT_EXPR,
+					 gfc_array_index_type, nelem,
+					 fold_convert (gfc_array_index_type,
+						       TYPE_SIZE_UNIT (etype)));
+	    TREE_TYPE (decl) = ptype;
+	    gfc_add_modify (body, decl, gfc_call_malloc (body, ptype, size));
+	    (*saved_decls)[cnt].cleanup = gfc_call_free (decl);
+	  }
+
+	/* TARGET applies to the data, not to the pointer to it.  A simd loop
+	   would privatize an addressable pointer by reference.  */
+	if (POINTER_TYPE_P (TREE_TYPE (decl))
+	    && GFC_ARRAY_TYPE_P (TREE_TYPE (decl)))
+	  TREE_ADDRESSABLE (decl) = 0;
 
 	symbol_attribute attr = gfc_expr_attr (el->expr);
 	if (type == LOCALITY_LOCAL
@@ -5323,15 +5742,130 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	    st.n.sym = &outer_sym;
 	    gfc_expr expr = *el->expr;
 	    expr.symtree = &st;
+	    gfc_expr *lhs = el->expr, *rhs = &expr;
+	    gfc_symbol inner_sym;
+	    if (result_var)
+	      {
+		/* Read the result through SYM, which gfc_conv_variable
+		   looks up in the ENTRY list by address.  */
+		inner_sym = *sym;
+		st.n.sym = &inner_sym;
+		lhs = &expr;
+		rhs = el->expr;
+		sym->backend_decl = outer_sym.backend_decl;
+		sym->attr = outer_sym.attr;
+		sym->result = outer_sym.result;
+		sym->module = outer_sym.module;
+		sym->ts.u.cl = outer_sym.ts.u.cl;
+	      }
+	    gfc_charlen *rhs_cl = NULL;
+	    if (deferred_len)
+	      {
+		rhs_cl = rhs->ts.u.cl;
+		rhs->ts.u.cl = &outer_cl;
+	      }
 	    tree t = (attr.pointer
-		      ? gfc_trans_pointer_assignment (el->expr, &expr)
-		      : gfc_trans_assignment (el->expr, &expr, false, false,
+		      ? gfc_trans_pointer_assignment (lhs, rhs)
+		      : gfc_trans_assignment (lhs, rhs, false, false,
 					      false, false));
+	    if (rhs_cl)
+	      rhs->ts.u.cl = rhs_cl;
+	    if (result_var)
+	      {
+		sym->backend_decl = inner_sym.backend_decl;
+		sym->attr = inner_sym.attr;
+		sym->result = inner_sym.result;
+		sym->module = inner_sym.module;
+		sym->ts.u.cl = inner_sym.ts.u.cl;
+	      }
 	    gfc_add_expr_to_block (body, t);
 	  }
 	cnt++;
       }
   gfc_stop_saved_local_decls ();
+}
+
+
+/* Return true if the value of E, a limit or stride of a nested FORALL, may
+   depend on more than constants, outer index-names and scalar variables that
+   the body cannot define.  Callback for gfc_traverse_expr.  */
+
+static bool
+forall_limit_needs_save (gfc_expr *e, gfc_symbol *, int *)
+{
+  switch (e->expr_type)
+    {
+    case EXPR_CONSTANT:
+      return false;
+
+    case EXPR_OP:
+      return e->value.op.op == INTRINSIC_USER;
+
+    case EXPR_FUNCTION:
+      return !(e->value.function.isym
+	       && e->value.function.isym->id == GFC_ISYM_CONVERSION);
+
+    case EXPR_VARIABLE:
+      {
+	gfc_symbol *sym = e->symtree->n.sym;
+	return (e->ref || sym->assoc || sym->attr.pointer
+		|| sym->attr.allocatable || sym->attr.target
+		|| sym->attr.volatile_ || sym->attr.in_equivalence
+		|| sym->attr.cray_pointee);
+      }
+
+    default:
+      return true;
+    }
+}
+
+
+/* Translate the limit or stride EXPR of the FORALL INFO.  For an outermost
+   FORALL, evaluate it in BLOCK.  For one nested in OUTER, it can use outer
+   index-names, so return an expression that is valid inside the outer loops.
+   If the body could change its value or it needs setup code, return a variable
+   instead and add to SAVE the code that stores the value for one iteration of
+   the outer loops.  SIZE is the number of these iterations, computed in BLOCK
+   when first needed.  POST frees the memory.  */
+
+static tree
+gfc_trans_forall_limit (gfc_expr *expr, forall_info *info, forall_info *outer,
+			tree *size, stmtblock_t *block, stmtblock_t *save,
+			stmtblock_t *post)
+{
+  gfc_se se;
+
+  gfc_init_se (&se, NULL);
+  gfc_conv_expr_val (&se, expr);
+  if (!outer)
+    {
+      gfc_add_block_to_block (block, &se.pre);
+      return gfc_evaluate_now (se.expr, block);
+    }
+
+  if (!se.pre.head
+      && !gfc_traverse_expr (expr, NULL, forall_limit_needs_save, 0))
+    return se.expr;
+
+  if (!info->limitindex)
+    {
+      info->limitindex = gfc_create_var (gfc_array_index_type, "li");
+      *size = compute_overall_iter_number (outer, gfc_index_one_node, NULL,
+					   block);
+    }
+
+  tree type = TREE_TYPE (se.expr);
+  tree ptr;
+  tree array = allocate_temp_for_forall_nest_1 (type, *size, block, &ptr);
+  tree elem = gfc_build_array_ref (array, info->limitindex, NULL);
+  gfc_add_block_to_block (save, &se.pre);
+  gfc_add_modify (save, elem, se.expr);
+  if (ptr)
+    gfc_add_expr_to_block (post, gfc_call_free (ptr));
+
+  tree var = gfc_create_var (type, "limit");
+  info->saved_limits = tree_cons (var, elem, info->saved_limits);
+  return var;
 }
 
 
@@ -5391,7 +5925,6 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
   tree maskindex;
   tree mask;
   tree pmask;
-  tree cycle_label = NULL_TREE;
   int n;
   int nvar;
   int need_temp;
@@ -5430,6 +5963,10 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
   gfc_init_block (&post);
   gfc_init_block (&block);
 
+  stmtblock_t save;
+  tree outer_size = NULL_TREE;
+  gfc_init_block (&save);
+
   n = 0;
   for (fa = code->ext.concur.forall_iterator; fa; fa = fa->next)
     {
@@ -5450,28 +5987,17 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
       sym->backend_decl = var[n];
 
       /* Work out the start, end and stride for the loop.  */
-      gfc_init_se (&se, NULL);
-      gfc_conv_expr_val (&se, fa->start);
-      /* Record it in this_forall.  */
-      this_forall->start = se.expr;
-      gfc_add_block_to_block (&block, &se.pre);
-      start[n] = se.expr;
+      start[n] = gfc_trans_forall_limit (fa->start, info, nested_forall_info,
+					 &outer_size, &block, &save, &post);
+      end[n] = gfc_trans_forall_limit (fa->end, info, nested_forall_info,
+				       &outer_size, &block, &save, &post);
+      step[n] = gfc_trans_forall_limit (fa->stride, info, nested_forall_info,
+					&outer_size, &block, &save, &post);
 
-      gfc_init_se (&se, NULL);
-      gfc_conv_expr_val (&se, fa->end);
-      /* Record it in this_forall.  */
-      this_forall->end = se.expr;
-      gfc_make_safe_expr (&se);
-      gfc_add_block_to_block (&block, &se.pre);
-      end[n] = se.expr;
-
-      gfc_init_se (&se, NULL);
-      gfc_conv_expr_val (&se, fa->stride);
-      /* Record it in this_forall.  */
-      this_forall->step = se.expr;
-      gfc_make_safe_expr (&se);
-      gfc_add_block_to_block (&block, &se.pre);
-      step[n] = se.expr;
+      /* Record them in this_forall.  */
+      this_forall->start = start[n];
+      this_forall->end = end[n];
+      this_forall->step = step[n];
 
       /* Copy loop annotations.  */
       this_forall->annot = fa->annot;
@@ -5493,19 +6019,25 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
     }
   nvar = n;
 
+  /* Save the limits and strides that need it before the body is executed.  */
+  if (info->limitindex)
+    {
+      gfc_add_modify (&block, info->limitindex, gfc_index_zero_node);
+      gfc_add_modify (&save, info->limitindex,
+		      fold_build2_loc (input_location, PLUS_EXPR,
+				       gfc_array_index_type, info->limitindex,
+				       gfc_index_one_node));
+      tmp = gfc_finish_block (&save);
+      tmp = gfc_trans_nested_forall_loop (nested_forall_info, tmp, 1);
+      gfc_add_expr_to_block (&block, tmp);
+    }
+
   /* Calculate the size needed for the current forall level.  */
   size = gfc_index_one_node;
   for (n = 0; n < nvar; n++)
     {
-      /* size = (end + step - start) / step.  */
-      tmp = fold_build2_loc (input_location, MINUS_EXPR, TREE_TYPE (start[n]),
-			     step[n], start[n]);
-      tmp = fold_build2_loc (input_location, PLUS_EXPR, TREE_TYPE (end[n]),
-			     end[n], tmp);
-      tmp = fold_build2_loc (input_location, FLOOR_DIV_EXPR, TREE_TYPE (tmp),
-			     tmp, step[n]);
-      tmp = convert (gfc_array_index_type, tmp);
-
+      tmp = gfc_loop_count_expr (start[n], end[n], step[n],
+				 gfc_array_index_type, input_location);
       size = fold_build2_loc (input_location, MULT_EXPR, gfc_array_index_type,
 			      size, tmp);
     }
@@ -5531,8 +6063,13 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
     {
       /* As the mask array can be very big, prefer compact boolean types.  */
       tree mask_type = gfc_get_logical_type (gfc_logical_kinds[0].kind);
+      stmtblock_t load;
+      gfc_init_block (&load);
+      if (info->saved_limits)
+	gfc_add_modify (&block, info->limitindex, gfc_index_zero_node);
+      gfc_load_forall_limits (info, &load);
       mask = allocate_temp_for_forall_nest (nested_forall_info, mask_type,
-					    size, NULL, &block, &pmask);
+					    size, &load, &block, &pmask);
       maskindex = gfc_create_var_np (gfc_array_index_type, "mi");
 
       /* Record them in the info structure.  */
@@ -5586,29 +6123,7 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
 
   if (code->op == EXEC_DO_CONCURRENT)
     {
-      gfc_init_block (&body);
-      cycle_label = gfc_build_label_decl (NULL_TREE);
-      code->cycle_label = cycle_label;
-
-      /* Handle LOCAL and LOCAL_INIT.  */
-      std::vector<symbol_and_tree_t> saved_decls;
-      gfc_trans_concurrent_locality_spec (false, &body, &saved_decls,
-					  code->ext.concur.locality);
-
-      /* Translate the body.  */
-      tmp = gfc_trans_code (code->block->next);
-      gfc_add_expr_to_block (&body, tmp);
-
-      /* Reset locality variables. */
-      gfc_trans_concurrent_locality_spec (true, &body, &saved_decls,
-					  code->ext.concur.locality);
-      if (TREE_USED (cycle_label))
-	{
-	  tmp = build1_v (LABEL_EXPR, cycle_label);
-	  gfc_add_expr_to_block (&body, tmp);
-	}
-
-      tmp = gfc_finish_block (&body);
+      tmp = gfc_trans_do_concurrent_iteration (code);
       nested_forall_info->do_concurrent = true;
       tmp = gfc_trans_nested_forall_loop (nested_forall_info, tmp, 1);
       gfc_add_expr_to_block (&block, tmp);
@@ -5749,8 +6264,67 @@ tree gfc_trans_forall (gfc_code * code)
 
 /* Translate the DO CONCURRENT construct.  */
 
+/* Translate one iteration of the DO CONCURRENT construct CODE: its body,
+   with the variables of LOCAL and LOCAL_INIT locality local to it.  */
+
+tree
+gfc_trans_do_concurrent_iteration (gfc_code *code)
+{
+  stmtblock_t body;
+  tree tmp;
+
+  gfc_init_block (&body);
+  code->cycle_label = gfc_build_label_decl (NULL_TREE);
+
+  std::vector<symbol_and_tree_t> saved_decls;
+  gfc_trans_concurrent_locality_spec (false, &body, &saved_decls,
+				      code->ext.concur.locality);
+
+  tmp = gfc_trans_code (code->block->next);
+  gfc_add_expr_to_block (&body, tmp);
+
+  if (TREE_USED (code->cycle_label))
+    {
+      tmp = build1_v (LABEL_EXPR, code->cycle_label);
+      gfc_add_expr_to_block (&body, tmp);
+    }
+
+  gfc_trans_concurrent_locality_spec (true, &body, &saved_decls,
+				      code->ext.concur.locality);
+
+  return gfc_finish_block (&body);
+}
+
+
 tree gfc_trans_do_concurrent (gfc_code * code)
 {
+  /* A construct without concurrent-controls is one iteration of a
+     construct lowered to OpenMP by gfc_trans_omp_do_concurrent, which
+     evaluates the mask in the iteration.  */
+  if (code->ext.concur.forall_iterator == NULL)
+    {
+      tree body = gfc_trans_do_concurrent_iteration (code);
+      if (!code->expr1)
+	return body;
+
+      stmtblock_t block;
+      gfc_se se;
+      gfc_init_block (&block);
+      gfc_init_se (&se, NULL);
+      gfc_conv_expr_val (&se, code->expr1);
+      gfc_add_block_to_block (&block, &se.pre);
+      tree tmp = build3_v (COND_EXPR,
+			   fold_convert (logical_type_node, se.expr), body,
+			   build_empty_stmt (input_location));
+      gfc_add_expr_to_block (&block, tmp);
+      gfc_add_block_to_block (&block, &se.post);
+      return gfc_finish_block (&block);
+    }
+
+  enum gfc_dc_to_omp kind = gfc_dc_omp_lowering (code);
+  if (kind != GFC_DC_OMP_NONE)
+    return gfc_trans_omp_do_concurrent (code, kind);
+
   return gfc_trans_forall_1 (code, NULL);
 }
 
@@ -6599,6 +7173,72 @@ gfc_trans_exit (gfc_code * code)
 }
 
 
+/* Add the type parameter list to a PDT structure expression.  */
+
+static void
+convert_structure_to_type_list (gfc_symbol *derived, gfc_expr *init)
+{
+  gfc_constructor *ctr;
+  gfc_component *cmp;
+  gfc_actual_arglist *parms = NULL;
+  ctr = gfc_constructor_first (init->value.constructor);
+  cmp = derived->components;
+  init->param_list = NULL;
+  for (; ctr && cmp; ctr = gfc_constructor_next (ctr), cmp = cmp->next)
+    {
+      if (!cmp->attr.pdt_kind && !cmp->attr.pdt_len)
+	break;
+      if (!init->param_list)
+	init->param_list = parms = gfc_get_actual_arglist ();
+      else
+	{
+	  parms->next = gfc_get_actual_arglist ();
+	  parms = parms->next;
+	}
+      parms->name = cmp->name;
+      parms->spec_type = ctr->expr ? SPEC_EXPLICIT : SPEC_ASSUMED;
+      parms->expr = gfc_copy_expr (ctr->expr);
+    }
+}
+
+
+/* Build param_list from explicit allocation parameters.  */
+
+static void
+build_param_list_from_expr (gfc_expr *init, gfc_actual_arglist *expr_param_list,
+			     gfc_symbol *derived)
+{
+  gfc_component *cmp;
+  gfc_actual_arglist *param, *parms = NULL;
+
+  if (!expr_param_list)
+    return;
+
+  init->param_list = NULL;
+  cmp = derived->components;
+  param = expr_param_list;
+
+  /* Build param_list using explicit parameters, matching components.  */
+  for (; cmp && param; cmp = cmp->next)
+    {
+      if (!cmp->attr.pdt_kind && !cmp->attr.pdt_len)
+	break;
+
+      if (!init->param_list)
+	init->param_list = parms = gfc_get_actual_arglist ();
+      else
+	{
+	  parms->next = gfc_get_actual_arglist ();
+	  parms = parms->next;
+	}
+      parms->name = cmp->name;
+      parms->spec_type = param->spec_type;
+      parms->expr = gfc_copy_expr (param->expr);
+      param = param->next;
+    }
+}
+
+
 /* Get the initializer expression for the code and expr of an allocate.
    When no initializer is needed return NULL.  */
 
@@ -6612,7 +7252,21 @@ allocate_get_initializer (gfc_code * code, gfc_expr * expr)
   if (code->ext.alloc.ts.type == BT_DERIVED
       && (code->ext.alloc.ts.u.derived->attr.alloc_comp
 	  || gfc_has_default_initializer (code->ext.alloc.ts.u.derived)))
-    return gfc_default_initializer (&code->ext.alloc.ts);
+    {
+      gfc_expr *init = gfc_default_initializer (&code->ext.alloc.ts);
+      if (code->ext.alloc.ts.u.derived->attr.pdt_type
+	  && init && init->expr_type == EXPR_STRUCTURE)
+	{
+	  /* Use explicit parameters from the allocate statement if available,
+	     otherwise extract from the structure constructor.  */
+	  if (expr && expr->param_list)
+	    build_param_list_from_expr (init, expr->param_list,
+					code->ext.alloc.ts.u.derived);
+	  else
+	    convert_structure_to_type_list (code->ext.alloc.ts.u.derived, init);
+	}
+      return init;
+    }
 
   if (gfc_bt_struct (expr->ts.type)
       && (expr->ts.u.derived->attr.alloc_comp
@@ -6626,6 +7280,187 @@ allocate_get_initializer (gfc_code * code, gfc_expr * expr)
 
   return NULL;
 }
+
+
+static bool
+fixup_assumed_PDT_parameters (stmtblock_t *block, gfc_code *code,
+			      gfc_actual_arglist *param_list, gfc_expr *expr)
+{
+   gfc_actual_arglist *parm;
+   gfc_component *c;
+   gfc_symbol *derived = NULL;
+   tree tmp, var = NULL_TREE;
+
+   if (expr->symtree->n.sym->attr.dummy)
+    {
+      var = expr->symtree->n.sym->hidden_pdt_dummy_decl;
+      if (var != NULL_TREE)
+	var = build_fold_indirect_ref_loc (input_location, var);
+    }
+
+  derived = IS_CLASS_PDT (expr) ? CLASS_DATA (expr)->ts.u.derived :
+				  expr->ts.u.derived;
+
+  parm = param_list;
+  for (; derived && parm; parm = parm->next)
+    {
+      tree cdecl, ctype, comp;
+      c = gfc_find_component (derived, parm->name, false, true, NULL);
+
+      if (!c || !c->attr.pdt_len || parm->expr != NULL
+	  || parm->spec_type == SPEC_DEFERRED)
+	continue;
+
+      if (var != NULL_TREE && c->backend_decl)
+	{
+	  char *name = xasprintf ("_%s_%s", expr->symtree->n.sym->name,
+				  c->name);
+	  gfc_symbol *s;
+	  cdecl = c->backend_decl;
+	  ctype = TREE_TYPE (cdecl);
+	  comp = fold_build3_loc (input_location, COMPONENT_REF, ctype,
+				  var, cdecl, NULL_TREE);
+	  gcc_assert (TREE_CODE (comp) != ERROR_MARK);
+	  tmp = gfc_create_var (ctype, "prm");
+	  TREE_STATIC (tmp) = 1;
+	  DECL_CONTEXT (tmp) = current_function_decl;
+	  gfc_add_modify (block, tmp, comp);
+	  gfc_get_symbol (name, expr->symtree->n.sym->ns, &s, &expr->where);
+	  s->ts.type = BT_INTEGER;
+	  s->ts.kind = c->ts.kind;
+	  s->attr.referenced = 1;
+	  s->attr.temporary = 1;
+	  s->backend_decl = tmp;
+	  gfc_get_symbol_decl (s);
+	  gfc_expr *p = gfc_lval_expr_from_sym (s);
+	  parm->expr = p;
+	  parm->spec_type = SPEC_EXPLICIT;
+	}
+      else if (c->initializer)
+	parm->expr = gfc_copy_expr (c->initializer);
+
+      if (parm->expr == NULL)
+	{
+	  gfc_error_now ("F2023 C939: Unable to find an expression "
+			 "for the parameter %qs at %L",
+			 c->name, &code->loc);
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+
+#define PARAMETER_MISMATCH 99
+
+static void
+check_PDT_parameters (stmtblock_t *block, gfc_code *code, gfc_expr *expr,
+		      gfc_se *se, int rtcheck, gfc_actual_arglist *param_list,
+		      tree stat, tree label_errmsg)
+{
+  gfc_actual_arglist *parm, *sym_parm;
+  gfc_component *c;
+  tree tmp;
+
+  if (IS_PDT (expr))
+    c = expr->ts.u.derived->components;
+  else
+    c = CLASS_DATA (expr)->ts.u.derived->components;
+  parm = param_list;
+  sym_parm = expr->symtree->n.sym->param_list;
+  parm = parm == sym_parm && !(code->expr1 || rtcheck) ? NULL : parm;
+  for (; c && parm && sym_parm;
+       c = c->next, parm = parm->next, sym_parm = sym_parm->next)
+    {
+      tree p1, p2, cond;
+      gfc_se tmp_se;
+      stmtblock_t cblock;
+
+      if (parm->spec_type != SPEC_EXPLICIT
+	  || sym_parm->spec_type != SPEC_EXPLICIT
+	  || c->attr.pdt_kind)
+	continue;
+
+      gcc_assert (parm->expr && sym_parm->expr);
+
+      /* Compare the parameter value from the allocate statement with
+	 that given in the allocate object declaration.  */
+      gfc_init_se (&tmp_se, NULL);
+      gfc_conv_expr (&tmp_se, parm->expr);
+      p1 = tmp_se.expr;
+      gfc_conv_expr (&tmp_se, sym_parm->expr);
+      p2 = tmp_se.expr;
+      gfc_add_block_to_block (block, &tmp_se.pre);
+      cond = fold_build2_loc (input_location, NE_EXPR,
+			      logical_type_node, p1, p2);
+      cond = gfc_evaluate_now (cond, block);
+
+      if (code->expr1)
+	{
+	  /* Set 'stat' to PARAMETER_MISMATCH if there is a mismatch
+	     in the parameter values.  */
+	  tree c1, c2;
+	  gfc_init_block (&cblock);
+	  if (code->expr2 == NULL)
+	    {
+	      gfc_add_expr_to_block (&cblock, gfc_call_free (se->expr));
+	      gfc_add_modify (&cblock,
+			      fold_convert (pvoid_type_node, se->expr),
+			      build_int_cst (pvoid_type_node, 0));
+	    }
+	  c1 = fold_build2_loc (input_location, MODIFY_EXPR,
+				void_type_node, stat,
+				build_int_cst (TREE_TYPE (stat),
+				PARAMETER_MISMATCH));
+	  gfc_add_expr_to_block (&cblock, c1);
+	  if (code->expr2 == NULL)
+	    {
+	      tmp = build1_v (GOTO_EXPR, label_errmsg);
+	      gfc_add_expr_to_block (&cblock, tmp);
+	    }
+	  c1 = gfc_finish_block (&cblock);
+	  c2 = fold_build2_loc (input_location, MODIFY_EXPR,
+				void_type_node, stat,
+				build_int_cst (TREE_TYPE (stat), 0));
+	  tmp = build3_v (COND_EXPR, cond, c1, c2);
+	  gfc_add_expr_to_block (block, tmp);
+	}
+
+      if (code->expr1 && code->expr2)
+	{
+	  /*  Deallocate the allocate object asc required by F2023
+	      9.7.1.2 p10 and jump to emit ERRMSG.  */
+	  gfc_init_block (&cblock);
+
+	  gfc_add_expr_to_block (&cblock, gfc_call_free (se->expr));
+	  gfc_add_modify (&cblock,
+			  fold_convert (pvoid_type_node, se->expr),
+			  build_int_cst (pvoid_type_node, 0));
+	  gfc_add_modify (&cblock,
+			  fold_convert (pvoid_type_node, se->expr),
+			  build_int_cst (pvoid_type_node, 0));
+	  tmp = build1_v (GOTO_EXPR, label_errmsg);
+	  gfc_add_expr_to_block (&cblock, tmp);
+	  tmp = build3_v (COND_EXPR, cond,
+			  gfc_finish_block (&cblock),
+			  build_empty_stmt (input_location));
+	  gfc_add_expr_to_block (block, tmp);
+	}
+
+      if (rtcheck)
+	{
+	  char *msg;
+	  msg = xasprintf ("Parameter mismatch for '%s' in ALLOCATE "
+			   "statement vs that in declaration of '%s'",
+			   c->name, expr->symtree->n.sym->name);
+	  gfc_trans_runtime_check (true, false, cond, block,
+				   &expr->where, msg);
+	  free (msg);
+	}
+    }
+}
+
 
 /* Translate the ALLOCATE statement.  */
 
@@ -6662,6 +7497,10 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
   symbol_attribute caf_attr;
   gfc_actual_arglist *param_list;
   tree ts_string_length = NULL_TREE;
+  const char *allmsg = "Attempt to allocate an allocated object";
+  const char *oommsg = "Insufficient virtual memory";
+  const char *pdtmsg = "PDT parameter mismatch";
+
 
   if (!code->ext.alloc.list)
     return NULL_TREE;
@@ -6701,7 +7540,6 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
       /* GOTO destinations.  */
       label_errmsg = gfc_build_label_decl (NULL_TREE);
       label_finish = gfc_build_label_decl (NULL_TREE);
-      TREE_USED (label_finish) = 0;
     }
 
   /* When an expr3 is present evaluate it only once.  The standards prevent a
@@ -6727,14 +7565,9 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 	vtab_needed = (al->expr->ts.type == BT_CLASS);
 
       gfc_init_se (&se, NULL);
-      /* When expr3 is a variable, i.e., a very simple expression, then
-	 convert it once here.  If one has a source expression that has
-	 substring references, part-refs, or %re/%im inquiries, wrap the
-	 entity in parentheses to force evaluation of the expression.  */
-      if (code->expr3->expr_type == EXPR_VARIABLE
-	  && is_subref_array (code->expr3))
-	code->expr3 = gfc_get_parentheses (code->expr3);
 
+      /* When expr3 is a variable, i.e., a very simple expression, then
+	 convert it once here.  */
       if (code->expr3->expr_type == EXPR_VARIABLE
 	  || code->expr3->expr_type == EXPR_ARRAY
 	  || code->expr3->expr_type == EXPR_CONSTANT)
@@ -6860,6 +7693,10 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 	    {
 	      gfc_allocate_lang_decl (var);
 	      GFC_DECL_SAVED_DESCRIPTOR (var) = desc;
+	      /* The expr3 rhs has the declared type, so index the elements of a
+		 class array by the span of the descriptor.  */
+	      if (code->expr3->ts.type == BT_CLASS && !is_coarray)
+		GFC_DECL_PTR_ARRAY_P (var) = 1;
 	    }
 	  gfc_add_modify_loc (input_location, &block, var, tmp);
 
@@ -7586,7 +8423,9 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 	}
 
       init_expr = NULL;
-      if (code->expr3 && !code->expr3->mold && e3_is != E3_MOLD)
+      if (code->expr3 && !code->expr3->mold && e3_is != E3_MOLD
+	  && !(expr->symtree->n.sym->attr.dummy
+	       && gfc_pdt_requires_hidden_arg (expr->symtree->n.sym)))
 	{
 	  /* Initialization via SOURCE block (or static default initializer).
 	     Switch off automatic reallocation since we have just done the
@@ -7667,12 +8506,44 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 	  else
 	    type_spec_dt = NULL;
 
+	  /* Search for a usable parameter list.  */
 	  if (code->expr3 && code->expr3->param_list)
 	    param_list = code->expr3->param_list;
+	  else if (code->expr3 && code->expr3->mold
+		   && code->expr3->expr_type == EXPR_VARIABLE)
+	    param_list = code->expr3->symtree->n.sym->param_list;
 	  else if (expr->param_list)
 	    param_list = expr->param_list;
 	  else
 	    param_list = expr->symtree->n.sym->param_list;
+
+	  /* ALLOCATE a dummy with an assumed (*) type-param-value. F2023 C939
+	     makes this the ONLY legal use of * in an ALLOCATE type-spec. The
+	     value is set in the caller, passed as hidden_pdt_dummy_decl and
+	     substitued below in fixup_assumed_PDT_parameters.  */
+	  if (type_spec_dt && code->ext.alloc.param_list
+	      && expr->symtree->n.sym->attr.dummy
+	      && expr->symtree->n.sym->hidden_pdt_dummy_decl != NULL_TREE)
+	    {
+	      declared = type_spec_dt;
+	      param_list = code->ext.alloc.param_list;
+	    }
+
+	  gcc_assert (param_list);
+
+	  /* If a LEN parameter is assumed, attempt to find a valid value if
+	     the expression is a dummy, otherwise set STAT and emit ERRMSG, if
+	     present, otherwise emit a runtime error.  */
+	  if (!fixup_assumed_PDT_parameters (&block, code, param_list, expr))
+	    goto pdt_parameter_error;
+
+	  /* If a LEN parameter is different from an explicit value in 'expr',
+	     emit either STAT and ERRMSG or a runtime error. If neither of
+	     these is available, silently continue with the allocation.  */
+	  check_PDT_parameters (&block, code, expr, &se, gfc_option.rtcheck,
+				param_list, stat,
+				code->expr2 ? label_errmsg : label_finish);
+
 	  /* For array allocations the allocate-shape-spec expression has
 	     rank 0 even though the symbol is an array.  Use the rank from
 	     the array descriptor when se.expr is a GFC descriptor so that
@@ -7708,15 +8579,51 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 	  if (tmp != NULL_TREE)
 	    gfc_add_expr_to_block (&block, tmp);
 	}
-      else if ((init_expr = allocate_get_initializer (code, expr)))
+      else if ((init_expr = allocate_get_initializer (code, expr))
+	       || (code->expr3 && code->expr3->expr_type == EXPR_STRUCTURE
+		   && code->expr3->mold && IS_PDT (code->expr3)))
 	{
 	  /* Use class_init_assign to initialize expr.  */
 	  gfc_code *ini;
 	  int realloc_lhs = flag_realloc_lhs;
+	  tree dealloc_pdt = NULL_TREE;
+
 	  ini = gfc_get_code (EXEC_INIT_ASSIGN);
 	  ini->expr1 = gfc_expr_to_initialize (expr);
-	  ini->expr2 = init_expr;
 	  flag_realloc_lhs = 0;
+
+	  if (init_expr == NULL)
+	    {
+	      init_expr = gfc_copy_expr (code->expr3);
+	      if (!init_expr->param_list)
+		convert_structure_to_type_list (code->expr3->ts.u.derived,
+						init_expr);
+	    }
+
+	  if (IS_PDT (init_expr) && init_expr->param_list)
+	    {
+	      gfc_expr *var;
+	      tree decl;
+	      var = gfc_get_temp_from_expr (init_expr, gfc_current_ns, false);
+	      decl = gfc_get_symbol_decl (var->symtree->n.sym);
+	      tmp = gfc_allocate_pdt_comp (init_expr->ts.u.derived, decl,
+					   0, init_expr->param_list);
+	      dealloc_pdt = gfc_deallocate_pdt_comp (init_expr->ts.u.derived,
+						     decl, 0);
+	      gfc_add_expr_to_block (&block, tmp);
+	      gfc_free_actual_arglist (init_expr->param_list);
+	      init_expr->param_list = NULL;
+	      /* Deallocate temporary PDT's allocatable components.  */
+	      if (var->symtree->n.sym->ts.u.derived->attr.alloc_comp)
+		{
+		  gfc_symbol *derived = var->symtree->n.sym->ts.u.derived;
+		  tree var_decl = gfc_get_symbol_decl (var->symtree->n.sym);
+		  tmp = gfc_deallocate_pdt_comp (derived, var_decl, 0);
+		  gfc_add_expr_to_block (&block, tmp);
+		}
+	      gfc_replace_expr (init_expr, var);
+	    }
+	  ini->expr2 = init_expr;
 	  tmp= gfc_trans_init_assign (ini);
 	  flag_realloc_lhs = realloc_lhs;
 	  gfc_free_statements (ini);
@@ -7724,7 +8631,11 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 	     it here.  */
 	  init_expr = NULL;
 	  gfc_add_expr_to_block (&block, tmp);
+	  if (dealloc_pdt != NULL_TREE)
+	    gfc_add_expr_to_block (&block, dealloc_pdt);
 	}
+
+pdt_parameter_error:
 
       /* Nullify all pointers in derived type coarrays.  This registers a
 	 token for them which allows their allocation.  */
@@ -7782,9 +8693,7 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
   /* ERRMSG - only useful if STAT is present.  */
   if (code->expr1 && code->expr2)
     {
-      const char *msg = "Attempt to allocate an allocated object";
-      const char *oommsg = "Insufficient virtual memory";
-      tree slen, dlen, errmsg_str, oom_str, oom_loc;
+      tree slen, dlen, errmsg_str, oom_str, oom_loc, pdt_str, pdt_loc;
       stmtblock_t errmsg_block;
 
       gfc_init_block (&errmsg_block);
@@ -7792,9 +8701,9 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
       errmsg_str = gfc_create_var (pchar_type_node, "ERRMSG");
       gfc_add_modify (&errmsg_block, errmsg_str,
 		gfc_build_addr_expr (pchar_type_node,
-			gfc_build_localized_cstring_const (msg)));
+			gfc_build_localized_cstring_const (allmsg)));
 
-      slen = build_int_cst (gfc_charlen_type_node, strlen (msg));
+      slen = build_int_cst (gfc_charlen_type_node, strlen (allmsg));
       dlen = gfc_get_expr_charlen (code->expr2);
       slen = fold_build2_loc (input_location, MIN_EXPR,
 			      TREE_TYPE (slen), dlen, slen);
@@ -7838,6 +8747,35 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
 		      dlen, build_empty_stmt (input_location));
 
       gfc_add_expr_to_block (&block, tmp);
+
+      /* Unlike the previous allocate errors the allocate object will have been
+	 successfully allocated. F2023 9.7.1.2 p10 mandates that it should be
+	 deallocated, so do this now.  */
+
+      pdt_str = gfc_create_var (pchar_type_node, "PDTMSG");
+      pdt_loc = gfc_build_localized_cstring_const (pdtmsg);
+      gfc_add_modify (&errmsg_block, pdt_str,
+		      gfc_build_addr_expr (pchar_type_node, pdt_loc));
+
+      slen = build_int_cst (gfc_charlen_type_node, strlen (oommsg));
+      dlen = gfc_get_expr_charlen (code->expr2);
+      slen = fold_build2_loc (input_location, MIN_EXPR,
+			      TREE_TYPE (slen), dlen, slen);
+
+      gfc_trans_string_copy (&errmsg_block, dlen, errmsg,
+			     code->expr2->ts.kind,
+			     slen, pdt_str,
+			     gfc_default_character_kind);
+      dlen = gfc_finish_block (&errmsg_block);
+
+      tmp = fold_build2_loc (input_location, EQ_EXPR, logical_type_node,
+			     stat, build_int_cst (TREE_TYPE (stat),
+						  PARAMETER_MISMATCH));
+
+      tmp = build3_v (COND_EXPR, tmp,
+		      dlen, build_empty_stmt (input_location));
+
+      gfc_add_expr_to_block (&block, tmp);
     }
 
   /* STAT block.  */
@@ -7865,14 +8803,17 @@ gfc_trans_allocate (gfc_code * code, gfc_omp_namelist *omp_allocate)
       gfc_add_expr_to_block (&post, tmp);
     }
 
+  /* The copy of the typespec parameter list is no longer needed.  */
+  if (code->ext.alloc.param_list)
+    gfc_free_actual_arglist (code->ext.alloc.param_list);
   gfc_add_block_to_block (&block, &se.post);
   gfc_add_block_to_block (&block, &post);
   if (code->expr3 && code->expr3->must_finalize)
     gfc_add_block_to_block (&block, &final_block);
-
   return gfc_finish_block (&block);
 }
 
+#undef PARAMETER_MISMATCH
 
 /* Translate a DEALLOCATE statement.  */
 
@@ -7965,6 +8906,21 @@ gfc_trans_deallocate (gfc_code *code)
 	}
 
       if (tmp)
+	{
+	  tree null_cond, zero;
+	  null_cond = se.expr;
+	  if (GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (se.expr)))
+	    null_cond = gfc_conv_descriptor_data_get (null_cond);
+	  zero = build_int_cst (TREE_TYPE (null_cond), 0);
+	  null_cond = fold_build2_loc (input_location, NE_EXPR,
+				       logical_type_node,
+				       null_cond, zero);
+	  tmp = build3_loc (input_location, COND_EXPR, void_type_node,
+			    null_cond, tmp,
+			    build_empty_stmt (input_location));
+	}
+
+      if (tmp)
 	gfc_add_expr_to_block (&se.pre, tmp);
 
       if (flag_coarray == GFC_FCOARRAY_LIB
@@ -7991,8 +8947,17 @@ gfc_trans_deallocate (gfc_code *code)
       if (expr->rank || is_coarray_array)
 	{
 	  gfc_ref *ref;
+	  /* class.cc(finalize_component) generates these, when a
+	     finalizable entity has a non-allocatable derived type array
+	     component, which has allocatable components.  EXPR then has the
+	     type of its last component, not of the array elements.  */
+	  bool fini_comp_array
+	    = (TREE_CODE (se.expr) == COMPONENT_REF
+	       && TREE_CODE (TREE_TYPE (se.expr)) == ARRAY_TYPE
+	       && TREE_CODE (TREE_TYPE (TREE_TYPE (se.expr))) == RECORD_TYPE);
 
-	  if (gfc_bt_struct (expr->ts.type)
+	  if (!fini_comp_array
+	      && gfc_bt_struct (expr->ts.type)
 	      && expr->ts.u.derived->attr.alloc_comp
 	      && !gfc_is_finalizable (expr->ts.u.derived, NULL))
 	    {
@@ -8039,16 +9004,10 @@ gfc_trans_deallocate (gfc_code *code)
 						caf_dtype);
 	      gfc_add_expr_to_block (&se.pre, tmp);
 	    }
-	  else if (TREE_CODE (se.expr) == COMPONENT_REF
-		   && TREE_CODE (TREE_TYPE (se.expr)) == ARRAY_TYPE
-		   && TREE_CODE (TREE_TYPE (TREE_TYPE (se.expr)))
-			== RECORD_TYPE)
+	  else if (fini_comp_array)
 	    {
-	      /* class.cc(finalize_component) generates these, when a
-		 finalizable entity has a non-allocatable derived type array
-		 component, which has allocatable components. Obtain the
-		 derived type of the array and deallocate the allocatable
-		 components. */
+	      /* Obtain the derived type of the array and deallocate the
+		 allocatable components.  */
 	      for (ref = expr->ref; ref; ref = ref->next)
 		{
 		  if (ref->u.c.component->attr.dimension
